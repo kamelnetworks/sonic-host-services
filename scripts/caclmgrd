@@ -96,6 +96,12 @@ class ControlPlaneAclManager(logger.Logger):
     BGP_NEIGHBOR = "BGP_NEIGHBOR"
     BGP_PEER_GROUP = "BGP_PEER_GROUP"
     BGP_PEER_RANGE = "BGP_PEER_RANGE"
+    BGP_INTERFACE_TABLES = [
+        "LOOPBACK_INTERFACE",
+        "INTERFACE",
+        "VLAN_INTERFACE",
+        "PORTCHANNEL_INTERFACE",
+    ]
 
     # To specify a port range instead of a single port, use iptables format:
     # separate start and end ports with a colon, e.g., "1000:2000"
@@ -679,6 +685,73 @@ class ControlPlaneAclManager(logger.Logger):
                 subprocess.call(insert_cmd)
                 self.log_info("Update DHCP chain: {}".format(' '.join(insert_cmd)))
 
+    def get_bgp_interface_addresses(self, config_db_connector, interface_name):
+        """Return the addresses configured on an interface in CONFIG_DB."""
+        addresses = []
+        for table_name in self.BGP_INTERFACE_TABLES:
+            table = config_db_connector.get_table(table_name)
+            if not table:
+                continue
+            for key in table:
+                if not _ip_prefix_in_key(key) or len(key) < 2:
+                    continue
+                iface_name, iface_cidr = key[0], key[1]
+                if iface_name != interface_name:
+                    continue
+                try:
+                    iface = ipaddress.ip_interface(iface_cidr)
+                except (TypeError, ValueError):
+                    self.log_warning("Ignoring malformed address '{}' on interface '{}'"
+                                     .format(iface_cidr, iface_name))
+                    continue
+                if iface.ip not in addresses:
+                    addresses.append(iface.ip)
+        return addresses
+
+    def generate_bgp_neighbor_iptables_commands(self, namespace, config_db_connector):
+        """Build the automatic TCP/179 permits for configured BGP neighbors."""
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        for key, config in config_db_connector.get_table(self.BGP_NEIGHBOR).items():
+            config = config or {}
+            peer = key[-1] if isinstance(key, tuple) else key
+            try:
+                peer_network = ipaddress.ip_network(str(peer), strict=False)
+            except (TypeError, ValueError):
+                # An interface name is a BGP unnumbered neighbor.
+                commands.append(prefix + [
+                    'ip6tables', '-A', 'INPUT', '-i', str(peer),
+                    '-s', 'fe80::/10', '-d', 'fe80::/10',
+                    '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+                ])
+                continue
+
+            binary = 'iptables' if peer_network.version == 4 else 'ip6tables'
+            local_ip = config.get('local_addr')
+            local_matches = [[]]
+            if local_ip:
+                try:
+                    local_network = ipaddress.ip_network(str(local_ip), strict=False)
+                except (TypeError, ValueError):
+                    # local_addr may name an interface instead of an address.
+                    local_addresses = self.get_bgp_interface_addresses(config_db_connector, str(local_ip))
+                    local_matches = [['-d', str(addr)] for addr in local_addresses
+                                     if addr.version == peer_network.version]
+                    if not local_matches:
+                        self.log_warning("Unable to resolve local_addr '{}' for BGP neighbor '{}'"
+                                         .format(local_ip, key))
+                        continue
+                else:
+                    if local_network.version != peer_network.version:
+                        self.log_warning("Inconsistent IP address types on BGP neighbor '{}'".format(key))
+                        continue
+                    local_matches = [['-d', str(local_ip)]]
+
+            for local_match in local_matches:
+                commands.append(prefix + [binary, '-A', 'INPUT', '-s', str(peer)] + local_match +
+                                ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
+        return commands
+
     def get_acl_rules_and_translate_to_iptables_commands(self, namespace, config_db_connector):
         """
         Retrieves current ACL tables and rules from Config DB, translates
@@ -784,45 +857,11 @@ class ControlPlaneAclManager(logger.Logger):
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-p', 'udp', '--dport', '546:547', '-j', 'ACCEPT'])
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-p', 'udp', '--dport', '546:547', '-j', 'ACCEPT'])
 
-        # Add iptables/ip6tables commands to allow relevant incoming BGP traffic
-        # TODO: Break this out to a new function to aid writing unit tests
-        #
-        # This supports the following configurations:
-        # - IPv4 neighbors w/ and w/o specified IPv4 source
-        # - IPv6 neighbors w/ and w/o specified IPv6 source
-        # - BGP Unnumbered, i.e. interface bound neighbors using link-local IPv6
-        for key, config in config_db_connector.get_table(self.BGP_NEIGHBOR).items():
-            # Format can either be VRF|Peer or just Peer (older format)
-            # Peer can be either a IPv4, IPv6, or an interface name.
-            # Treat it as a potential CIDR to allow for e.g. dynamic BGP neighbors,
-            # and if it does not parse then use it as an interface.
-            peer = key[-1] if isinstance(key, tuple) else key
-            name = config.get('name', 'unnamed')
-            local_ip = config.get('local_addr', None)
-            local_network = None
-            local_match = []
-            if local_ip is not None:
-                # Use network to aid comparision between peer and local network object
-                local_network = ipaddress.ip_network(local_ip)
-                local_match = ['-d', local_ip]
-            try:
-                peer_network = ipaddress.ip_network(peer, strict=False)
-                if local_network is not None and peer_network.__class__ != local_network.__class__:
-                    self.log_warning("Inconsistent IP address types on BGP neighbor '{}'".format(key))
-                    continue
-                # Treat as IPv4/IPv6 address source
-                peer_match = ['-s', peer]
-            except ValueError:
-                # Treat as incoming interface for BGP Unnumbered
-                peer_match = ['-i', peer]
-                local_network = ipaddress.ip_network('fe80::/10')
-                local_match = ['-d', 'fe80::/10']
-            if isinstance(local_network, ipaddress.IPv4Network):
-                iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT'] + peer_match + local_match + ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
-            elif isinstance(local_network, ipaddress.IPv6Network):
-                iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT'] + peer_match + local_match + ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
-            else:
-                self.log_warning("Unrecognized IP address type on BGP neighbor '{}'".format(key))
+        # Add iptables/ip6tables commands to allow relevant incoming BGP traffic.
+        # Numbered neighbors use the peer address family and, when configured,
+        # the local address (an IP or an interface resolved through CONFIG_DB).
+        # Interface names are BGP unnumbered neighbors.
+        iptables_cmds += self.generate_bgp_neighbor_iptables_commands(namespace, config_db_connector)
 
         # TODO: BGP_PEER_RANGE and BGP_PEER_GROUP is not implemented yet, so if they are defined allow BGP from everyone
         if config_db_connector.get_table(self.BGP_PEER_RANGE) or config_db_connector.get_table(self.BGP_PEER_GROUP):
