@@ -749,7 +749,31 @@ class ControlPlaneAclManager(logger.Logger):
 
             for local_match in local_matches:
                 commands.append(prefix + [binary, '-A', 'INPUT', '-s', str(peer)] + local_match +
-                                ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
+                                ['!', '-i', 'eth0', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
+        return commands
+
+    def generate_bgp_peer_range_iptables_commands(self, namespace, config_db_connector):
+        """Build TCP/179 permits for every prefix in BGP_PEER_RANGE."""
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        for key, config in config_db_connector.get_table(self.BGP_PEER_RANGE).items():
+            ip_ranges = (config or {}).get('ip_range', [])
+            if isinstance(ip_ranges, str):
+                ip_ranges = [ip_ranges]
+            if not ip_ranges:
+                continue
+            for ip_range in ip_ranges:
+                try:
+                    network = ipaddress.ip_network(str(ip_range), strict=False)
+                except (TypeError, ValueError):
+                    self.log_warning("Ignoring malformed BGP_PEER_RANGE '{}' ip_range '{}'"
+                                     .format(key, ip_range))
+                    continue
+                binary = 'iptables' if network.version == 4 else 'ip6tables'
+                commands.append(prefix + [
+                    binary, '-A', 'INPUT', '-s', str(ip_range),
+                    '!', '-i', 'eth0', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+                ])
         return commands
 
     def get_acl_rules_and_translate_to_iptables_commands(self, namespace, config_db_connector):
@@ -856,17 +880,6 @@ class ControlPlaneAclManager(logger.Logger):
         # Add iptables/ip6tables commands to allow all incoming IPv6 DHCP packets
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-p', 'udp', '--dport', '546:547', '-j', 'ACCEPT'])
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-p', 'udp', '--dport', '546:547', '-j', 'ACCEPT'])
-
-        # Add iptables/ip6tables commands to allow relevant incoming BGP traffic.
-        # Numbered neighbors use the peer address family and, when configured,
-        # the local address (an IP or an interface resolved through CONFIG_DB).
-        # Interface names are BGP unnumbered neighbors.
-        iptables_cmds += self.generate_bgp_neighbor_iptables_commands(namespace, config_db_connector)
-
-        # TODO: BGP_PEER_RANGE and BGP_PEER_GROUP is not implemented yet, so if they are defined allow BGP from everyone
-        if config_db_connector.get_table(self.BGP_PEER_RANGE) or config_db_connector.get_table(self.BGP_PEER_GROUP):
-            iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
-            iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
 
         # Add ip6tables commands to disable connection tracking for icmpv6 traffic
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-t', 'raw', '-A', 'PREROUTING', '-p', 'ipv6-icmp', '-j', 'NOTRACK'])
@@ -1037,6 +1050,13 @@ class ControlPlaneAclManager(logger.Logger):
                                 if tcp_flags_mask > 0:
                                     rule_cmd += ["--tcp-flags", "{}".format(self.parse_int_to_tcp_flags(tcp_flags_mask)), "{}".format(self.parse_int_to_tcp_flags(tcp_flags))]
 
+                            # A BGP CTRLPLANE ACL is emitted before the automatic
+                            # session permits and cannot open the management port.
+                            if acl_service == "BGP" and not any(
+                                    rule_cmd[i:i + 3] == ['!', '-i', 'eth0']
+                                    for i in range(len(rule_cmd) - 2)):
+                                rule_cmd += self.exclude_mgmt_port_rule
+
                             # Append the packet action as the jump target
                             rule_cmd += ["-j", "{}".format(rule_props["PACKET_ACTION"])]
 
@@ -1045,6 +1065,15 @@ class ControlPlaneAclManager(logger.Logger):
 
 
                 service_to_source_ip_map.update({ acl_service:{ "ipv4":ipv4_src_ip_set, "ipv6":ipv6_src_ip_set } })
+
+        # Emit explicit BGP CTRLPLANE ACL rules first (above), then the automatic
+        # per-session permits, so a configured BGP ACL DROP wins for that source.
+        # Numbered neighbors use the peer address family and, when configured,
+        # the local address (an IP or an interface resolved through CONFIG_DB).
+        # Interface names are BGP unnumbered neighbors. BGP_PEER_GROUP alone
+        # defines no sources; only BGP_PEER_RANGE prefixes are permitted.
+        iptables_cmds += self.generate_bgp_neighbor_iptables_commands(namespace, config_db_connector)
+        iptables_cmds += self.generate_bgp_peer_range_iptables_commands(namespace, config_db_connector)
 
         # Add iptables commands to block ip2me traffic
         iptables_cmds += self.generate_block_ip2me_traffic_iptables_commands(namespace, config_db_connector)
