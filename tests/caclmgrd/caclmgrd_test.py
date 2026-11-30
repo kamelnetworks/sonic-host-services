@@ -227,6 +227,9 @@ class TestCaclmgrd(TestCase):
             ("SSH_ONLY|RULE_1", "SET", [("PRIORITY", "9999"), ("PACKET_ACTION", "ACCEPT"), ("IP_PROTOCOL", "6"), ("L4_DST_PORT", "22")]),
             ("", None, None),
         ]
+        # The BGP and interface subscribers share the same mock and are drained
+        # after the ACL subscribers; give each one an empty pop.
+        pop_values += [("", None, None)] * 7
         mock_swsscommon.SubscriberStateTable.return_value.pop.side_effect = pop_values
         mock_swsscommon.CastSelectableToRedisSelectObj.return_value.getDbConnector.return_value.getNamespace.return_value = ""
         # Exactly one select() iteration; the second getDbId() raises StopIteration

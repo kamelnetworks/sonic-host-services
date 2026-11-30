@@ -1368,6 +1368,10 @@ class ControlPlaneAclManager(logger.Logger):
         config_db_subscriber_table_map = {}
         # Map of Namespace <--> VRF table subscriber; the rules carry one localhost ACCEPT pair per VRF
         vrf_subscriber_table_map = {}
+        # Map of Namespace <--> BGP/interface table subscribers. These keys can
+        # contain '|' (for example a VRF-qualified neighbor), so they must not
+        # go through the ACL_RULE handler.
+        bgp_subscriber_table_map = {}
 
         # Loop through all asic namespaces (if present) and host namespace (DEFAULT_NAMESPACE)
         for namespace in list(self.config_db_map.keys()):
@@ -1390,6 +1394,14 @@ class ControlPlaneAclManager(logger.Logger):
             subscribe_vrf_table = swsscommon.SubscriberStateTable(acl_db_connector, self.VRF_TABLE)
             sel.addSelectable(subscribe_vrf_table)
             vrf_subscriber_table_map[namespace] = subscribe_vrf_table
+            # Subscribe to the BGP and interface tables that feed the automatic
+            # TCP/179 permits and the ip2me DROP list.
+            bgp_subscriber_table_map[namespace] = []
+            for table_name in ([self.BGP_NEIGHBOR, self.BGP_PEER_RANGE, self.BGP_PEER_GROUP] +
+                               self.BGP_INTERFACE_TABLES):
+                subscribe_bgp_table = swsscommon.SubscriberStateTable(acl_db_connector, table_name)
+                sel.addSelectable(subscribe_bgp_table)
+                bgp_subscriber_table_map[namespace].append(subscribe_bgp_table)
 
         # Get the ACL rule table seprator
         acl_rule_table_seprator = subscribe_acl_rule_table.getTableNameSeparator()
@@ -1517,6 +1529,18 @@ class ControlPlaneAclManager(logger.Logger):
                                           .format(key, namespace, acl_table))
                         elif acl_table_entry.get("type") == self.ACL_TABLE_TYPE_CTRLPLANE:
                             ctrl_plane_acl_notification.add(namespace)
+
+            # A BGP or interface table change alters the automatic BGP permits
+            # and/or the ip2me DROP list, so rebuild through the same debounce
+            # path as control plane ACL changes.
+            for table in bgp_subscriber_table_map[namespace]:
+                while True:
+                    key, op, fvs = table.pop()
+                    if not key:
+                        break
+                    self.log_info("BGP/interface table entry '{}' {} in namespace '{}', rebuilding rules"
+                                  .format(key, op, namespace))
+                    ctrl_plane_acl_notification.add(namespace)
 
             # Update the Control Plane ACL of the namespace that got config db acl table event
             for namespace in ctrl_plane_acl_notification:
