@@ -13,6 +13,7 @@
 try:
     import ipaddress
     import os
+    import re
     import subprocess
     import sys
     import threading
@@ -91,6 +92,7 @@ class ControlPlaneAclManager(logger.Logger):
     MID_PLANE_BRIDGE_TABLE = "MID_PLANE_BRIDGE"
 
     MGMT_VRF_TABLE = "MGMT_VRF_CONFIG"
+    MGMT_INTERFACE_TABLE = "MGMT_INTERFACE"
     VRF_TABLE = "VRF"
 
     BGP_NEIGHBOR = "BGP_NEIGHBOR"
@@ -685,6 +687,85 @@ class ControlPlaneAclManager(logger.Logger):
                 subprocess.call(insert_cmd)
                 self.log_info("Update DHCP chain: {}".format(' '.join(insert_cmd)))
 
+    def _add_mgmt_port_exclusion(self, rule):
+        """Keep TCP/179 permits off the management port.
+
+        iptables accepts only one input-interface option, so never append the
+        management exclusion to a rule that already has an ingress match. A
+        positive non-management interface already excludes eth0; an explicit
+        rule that names eth0 is still covered by the BGP management deny
+        emitted after the automatic permits.
+        """
+        if '-i' not in rule:
+            rule.extend(self.exclude_mgmt_port_rule)
+        return rule
+
+    def get_bgp_management_addresses(self, config_db_connector):
+        """Return the management-interface addresses BGP must never reach."""
+        addresses = []
+        raw_values = []
+
+        mgmt_table = config_db_connector.get_table(self.MGMT_INTERFACE_TABLE)
+        for key in mgmt_table:
+            if not _ip_prefix_in_key(key) or len(key) < 2:
+                continue
+            raw_values.append(key[1])
+
+        # Also cover addresses discovered at runtime for the namespace
+        # management port and the per-namespace docker management addresses.
+        for attr in ('namespace_mgmt_ip', 'namespace_mgmt_ipv6'):
+            value = getattr(self, attr, None)
+            if isinstance(value, str):
+                raw_values.append(value)
+        for attr in ('namespace_docker_mgmt_ip', 'namespace_docker_mgmt_ipv6'):
+            values = getattr(self, attr, None)
+            if isinstance(values, dict):
+                raw_values.extend(v for v in values.values() if isinstance(v, str))
+
+        for value in raw_values:
+            try:
+                address = ipaddress.ip_interface(str(value)).ip
+            except (TypeError, ValueError):
+                self.log_warning("Ignoring malformed management address '{}'".format(value))
+                continue
+            if address not in addresses:
+                addresses.append(address)
+        return addresses
+
+    def generate_bgp_default_deny_iptables_commands(self, namespace, config_db_connector):
+        """Enforce Decision #38 default deny for TCP/179.
+
+        The management denies and the terminal DROP are emitted after all
+        approved BGP permits, so earlier explicit ACL ACCEPTs cannot open the
+        management port and an unconfigured peer falls through to DROP even
+        when no explicit control-plane ACL exists.
+        """
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+
+        # BGP never runs on the management port, regardless of source.
+        for binary in ('iptables', 'ip6tables'):
+            commands.append(prefix + [
+                binary, '-A', 'INPUT', '-i', 'eth0',
+                '-p', 'tcp', '--dport', '179', '-j', 'DROP',
+            ])
+
+        # Also deny BGP addressed to management-interface IPs arriving on a
+        # front-panel port (the ip2me rules do not cover these addresses).
+        for address in self.get_bgp_management_addresses(config_db_connector):
+            binary = 'iptables' if address.version == 4 else 'ip6tables'
+            commands.append(prefix + [
+                binary, '-A', 'INPUT', '-d', str(address),
+                '-p', 'tcp', '--dport', '179', '-j', 'DROP',
+            ])
+
+        # Terminal TCP/179 deny: only the approved permits above may accept.
+        for binary in ('iptables', 'ip6tables'):
+            commands.append(prefix + [
+                binary, '-A', 'INPUT', '-p', 'tcp', '--dport', '179', '-j', 'DROP',
+            ])
+        return commands
+
     def get_bgp_interface_addresses(self, config_db_connector, interface_name):
         """Return the addresses configured on an interface in CONFIG_DB."""
         addresses = []
@@ -718,12 +799,22 @@ class ControlPlaneAclManager(logger.Logger):
             try:
                 peer_network = ipaddress.ip_network(str(peer), strict=False)
             except (TypeError, ValueError):
-                # An interface name is a BGP unnumbered neighbor.
-                commands.append(prefix + [
-                    'ip6tables', '-A', 'INPUT', '-i', str(peer),
+                # An interface name is a BGP unnumbered neighbor. Only real
+                # port, port-channel and VLAN names may become an -i match;
+                # garbage keys are logged and skipped.
+                interface_name = str(peer)
+                if not re.match(r'^(?:Ethernet|PortChannel|Vlan)\d+$', interface_name):
+                    self.log_warning("Ignoring BGP_NEIGHBOR '{}': not an IP address or a valid "
+                                     "unnumbered interface name".format(key))
+                    continue
+                rule = prefix + [
+                    'ip6tables', '-A', 'INPUT', '-i', interface_name,
                     '-s', 'fe80::/10', '-d', 'fe80::/10',
                     '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
-                ])
+                ]
+                # The positive interface match already excludes eth0; adding
+                # another -i would be rejected by iptables.
+                commands.append(self._add_mgmt_port_exclusion(rule))
                 continue
 
             binary = 'iptables' if peer_network.version == 4 else 'ip6tables'
@@ -748,8 +839,10 @@ class ControlPlaneAclManager(logger.Logger):
                     local_matches = [['-d', str(local_ip)]]
 
             for local_match in local_matches:
-                commands.append(prefix + [binary, '-A', 'INPUT', '-s', str(peer)] + local_match +
-                                ['!', '-i', 'eth0', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
+                rule = prefix + [binary, '-A', 'INPUT', '-s', str(peer)] + local_match + [
+                    '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+                ]
+                commands.append(self._add_mgmt_port_exclusion(rule))
         return commands
 
     def generate_bgp_peer_range_iptables_commands(self, namespace, config_db_connector):
@@ -770,10 +863,11 @@ class ControlPlaneAclManager(logger.Logger):
                                      .format(key, ip_range))
                     continue
                 binary = 'iptables' if network.version == 4 else 'ip6tables'
-                commands.append(prefix + [
+                rule = prefix + [
                     binary, '-A', 'INPUT', '-s', str(ip_range),
-                    '!', '-i', 'eth0', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
-                ])
+                    '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+                ]
+                commands.append(self._add_mgmt_port_exclusion(rule))
         return commands
 
     def get_acl_rules_and_translate_to_iptables_commands(self, namespace, config_db_connector):
@@ -1051,11 +1145,11 @@ class ControlPlaneAclManager(logger.Logger):
                                     rule_cmd += ["--tcp-flags", "{}".format(self.parse_int_to_tcp_flags(tcp_flags_mask)), "{}".format(self.parse_int_to_tcp_flags(tcp_flags))]
 
                             # A BGP CTRLPLANE ACL is emitted before the automatic
-                            # session permits and cannot open the management port.
-                            if acl_service == "BGP" and not any(
-                                    rule_cmd[i:i + 3] == ['!', '-i', 'eth0']
-                                    for i in range(len(rule_cmd) - 2)):
-                                rule_cmd += self.exclude_mgmt_port_rule
+                            # session permits and cannot open the management
+                            # port. Keep an explicit IN_PORTS match instead of
+                            # appending a second (rejected) -i option.
+                            if acl_service == "BGP":
+                                self._add_mgmt_port_exclusion(rule_cmd)
 
                             # Append the packet action as the jump target
                             rule_cmd += ["-j", "{}".format(rule_props["PACKET_ACTION"])]
@@ -1074,6 +1168,10 @@ class ControlPlaneAclManager(logger.Logger):
         # defines no sources; only BGP_PEER_RANGE prefixes are permitted.
         iptables_cmds += self.generate_bgp_neighbor_iptables_commands(namespace, config_db_connector)
         iptables_cmds += self.generate_bgp_peer_range_iptables_commands(namespace, config_db_connector)
+
+        # After the approved BGP permits, enforce the management exclusion and
+        # the terminal TCP/179 default deny even when no explicit ACL exists.
+        iptables_cmds += self.generate_bgp_default_deny_iptables_commands(namespace, config_db_connector)
 
         # Add iptables commands to block ip2me traffic
         iptables_cmds += self.generate_block_ip2me_traffic_iptables_commands(namespace, config_db_connector)
