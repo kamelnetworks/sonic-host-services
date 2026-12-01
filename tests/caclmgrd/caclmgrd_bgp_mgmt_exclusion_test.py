@@ -154,11 +154,13 @@ class TestCaclmgrdBgpMgmtExclusion(TestCase):
         config.update(tables)
         return config
 
-    def _generate_config(self, config, fs):
+    def _generate_config(self, config, fs, mock_warning=False):
         if not os.path.exists(DBCONFIG_PATH):
             fs.create_file(DBCONFIG_PATH)
         MockConfigDb.set_config_db(config)
         daemon = self._build_daemon()
+        if mock_warning:
+            daemon.log_warning = mock.MagicMock()
         rules, _ = daemon.get_acl_rules_and_translate_to_iptables_commands('', MockConfigDb())
         return daemon, [list(r) for r in rules]
 
@@ -194,6 +196,62 @@ class TestCaclmgrdBgpMgmtExclusion(TestCase):
         self.assertTrue(any(_is_bgp_rule(r, 'DROP') and _has_match(r, ['-i', 'eth0'])
                             for r in rules),
                         "no BGP management-port deny in: {}".format(rules))
+
+    @patchfs
+    def test_explicit_bgp_accept_on_management_interface_is_skipped(self, fs):
+        """An explicit ACCEPT with IN_PORTS eth0 must not open the mgmt port."""
+        config = self._config(
+            ACL_TABLE={
+                "BGP_ACL": {
+                    "stage": "INGRESS",
+                    "type": "CTRLPLANE",
+                    "services": ["BGP"],
+                },
+            },
+            ACL_RULE={
+                "BGP_ACL|ALLOW_MGMT": {
+                    "PACKET_ACTION": "ACCEPT",
+                    "PRIORITY": "9998",
+                    "SRC_IP": "203.0.113.0/24",
+                    "IN_PORTS": "eth0",
+                },
+            },
+        )
+        daemon, rules = self._generate_config(config, fs, mock_warning=True)
+        accepts = [r for r in rules
+                   if _is_bgp_permit(r) and _has_match(r, ['-i', 'eth0'])]
+        self.assertEqual(accepts, [],
+                         "explicit BGP ACCEPT opened the management port: {}".format(accepts))
+        self.assertTrue(daemon.log_warning.called,
+                        "skipped management ACCEPT must be logged")
+
+    @patchfs
+    def test_bgp_globals_listen_prefixes_are_permitted_and_validated(self, fs):
+        """Unified-mode listen prefixes become scoped permits; garbage is skipped."""
+        config = self._config(
+            BGP_GLOBALS_LISTEN_PREFIX={
+                "default|10.255.0.0/25": {"peer_group": "PEER_V4"},
+                "Vrf1|fc00:255::/64": {"peer_group": "PEER_V6"},
+                "default|not-a-prefix": {"peer_group": "BROKEN"},
+            },
+        )
+        daemon, rules = self._generate_config(config, fs, mock_warning=True)
+        permits = [r for r in rules
+                   if _is_bgp_permit(r) and _has_match(r, ['--dport', '179'])]
+        self.assertTrue(any(r[0] == 'iptables' and _has_match(r, ['-s', '10.255.0.0/25'])
+                            for r in permits),
+                        "no IPv4 listen-prefix permit in: {}".format(rules))
+        self.assertTrue(any(r[0] == 'ip6tables' and _has_match(r, ['-s', 'fc00:255::/64'])
+                            for r in permits),
+                        "no IPv6 listen-prefix permit in: {}".format(rules))
+        self.assertFalse(any(_has_match(r, ['-s', 'not-a-prefix']) for r in permits),
+                         "malformed listen prefix was emitted: {}".format(permits))
+        for rule in permits:
+            if _has_match(rule, ['-s', '10.255.0.0/25']) or                     _has_match(rule, ['-s', 'fc00:255::/64']):
+                self.assertTrue(_has_mgmt_exclusion(rule),
+                                "listen-prefix permit lacks mgmt exclusion: {}".format(rule))
+        self.assertTrue(daemon.log_warning.called,
+                        "malformed listen prefix must be logged")
 
     @patchfs
     def test_scoped_bgp_acl_drop_with_in_ports_beats_automatic_permit(self, fs):

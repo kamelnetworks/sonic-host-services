@@ -3,9 +3,10 @@
 
     Each vector is one CONFIG_DB change event. "regenerates" says whether the
     daemon's main loop must schedule a control plane ACL regeneration for it.
-    The per-session BGP permits are derived from BGP_NEIGHBOR, BGP_PEER_RANGE
-    and BGP_PEER_GROUP, so any add/change/delete in those tables has to go
-    through the same locking/debounce path as an ACL_TABLE change.
+    The per-session BGP permits are derived from BGP_NEIGHBOR, BGP_PEER_RANGE,
+    BGP_GLOBALS_LISTEN_PREFIX and BGP_PEER_GROUP, so any add/change/delete in
+    those tables has to go through the same locking/debounce path as an
+    ACL_TABLE change.
 """
 
 CACLMGRD_BGP_SUBSCRIPTION_CONFIG_DB = {
@@ -86,6 +87,22 @@ CACLMGRD_BGP_SUBSCRIPTION_TEST_VECTOR = [
         {
             "table": "BGP_PEER_RANGE",
             "event": ("BGPSLBPassive", "DEL", []),
+            "regenerates": True,
+        },
+    ],
+    [
+        "BGP_GLOBALS_LISTEN_PREFIX_SET",
+        {
+            "table": "BGP_GLOBALS_LISTEN_PREFIX",
+            "event": ("default|10.255.0.0/25", "SET", [("peer_group", "PEER_V4")]),
+            "regenerates": True,
+        },
+    ],
+    [
+        "BGP_GLOBALS_LISTEN_PREFIX_DEL",
+        {
+            "table": "BGP_GLOBALS_LISTEN_PREFIX",
+            "event": ("default|10.255.0.0/25", "DEL", []),
             "regenerates": True,
         },
     ],

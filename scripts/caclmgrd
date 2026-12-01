@@ -98,6 +98,7 @@ class ControlPlaneAclManager(logger.Logger):
     BGP_NEIGHBOR = "BGP_NEIGHBOR"
     BGP_PEER_GROUP = "BGP_PEER_GROUP"
     BGP_PEER_RANGE = "BGP_PEER_RANGE"
+    BGP_GLOBALS_LISTEN_PREFIX = "BGP_GLOBALS_LISTEN_PREFIX"
     BGP_INTERFACE_TABLES = [
         "LOOPBACK_INTERFACE",
         "INTERFACE",
@@ -687,14 +688,34 @@ class ControlPlaneAclManager(logger.Logger):
                 subprocess.call(insert_cmd)
                 self.log_info("Update DHCP chain: {}".format(' '.join(insert_cmd)))
 
-    def _add_mgmt_port_exclusion(self, rule):
-        """Keep TCP/179 permits off the management port.
+    def _management_interface_names(self, config_db_connector):
+        """Return interface names that belong to the management plane."""
+        names = {'eth0', 'mgmt'}
+        for key in config_db_connector.get_table(self.MGMT_INTERFACE_TABLE):
+            if _ip_prefix_in_key(key) and len(key) >= 1:
+                names.add(str(key[0]))
+            elif isinstance(key, str):
+                names.add(key.split('|')[0])
+        return names
 
-        iptables accepts only one input-interface option, so never append the
-        management exclusion to a rule that already has an ingress match. A
-        positive non-management interface already excludes eth0; an explicit
-        rule that names eth0 is still covered by the BGP management deny
-        emitted after the automatic permits.
+    def _is_management_interface(self, interface_names, config_db_connector):
+        names = self._management_interface_names(config_db_connector)
+        if isinstance(interface_names, (list, tuple, set)):
+            requested = [str(name).strip() for name in interface_names]
+        else:
+            requested = [name.strip() for name in str(interface_names).split(',')]
+        for name in requested:
+            if name in names or name.split('.')[0] in names:
+                return True
+        return False
+
+    def _add_mgmt_port_exclusion(self, rule):
+        """Add the management-port exclusion when the rule has no -i match.
+
+        iptables accepts only one input-interface option. Explicit BGP ACL
+        ACCEPT rules whose ingress is a management interface are rejected
+        before this helper is called; for non-management ingress the positive
+        -i match already excludes the management port.
         """
         if '-i' not in rule:
             rule.extend(self.exclude_mgmt_port_rule)
@@ -868,6 +889,30 @@ class ControlPlaneAclManager(logger.Logger):
                     '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
                 ]
                 commands.append(self._add_mgmt_port_exclusion(rule))
+        return commands
+
+    def generate_bgp_listen_prefix_iptables_commands(self, namespace, config_db_connector):
+        """Build TCP/179 permits for frrcfgd dynamic-listen prefixes.
+
+        In unified mode frrcfgd reads dynamic neighbors from
+        BGP_GLOBALS_LISTEN_PREFIX (key ``vrf|prefix``), not BGP_PEER_RANGE.
+        """
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        for key in config_db_connector.get_table(self.BGP_GLOBALS_LISTEN_PREFIX):
+            ip_prefix = key[-1] if isinstance(key, tuple) else str(key).split('|')[-1]
+            try:
+                network = ipaddress.ip_network(str(ip_prefix), strict=False)
+            except (TypeError, ValueError):
+                self.log_warning("Ignoring malformed BGP_GLOBALS_LISTEN_PREFIX '{}'"
+                                 .format(key))
+                continue
+            binary = 'iptables' if network.version == 4 else 'ip6tables'
+            rule = prefix + [
+                binary, '-A', 'INPUT', '-s', str(ip_prefix),
+                '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+            ]
+            commands.append(self._add_mgmt_port_exclusion(rule))
         return commands
 
     def get_acl_rules_and_translate_to_iptables_commands(self, namespace, config_db_connector):
@@ -1101,6 +1146,20 @@ class ControlPlaneAclManager(logger.Logger):
                         self.log_error("ACL rule does not contain PACKET_ACTION property")
                         continue
 
+                    # Decision #38 point 3: an explicit BGP ACCEPT can never
+                    # open the management port. Skip it rather than emitting an
+                    # ACCEPT that would match before the management deny.
+                    if (acl_service == "BGP" and
+                            rule_props["PACKET_ACTION"] == "ACCEPT" and
+                            rule_props.get("IN_PORTS") and
+                            self._is_management_interface(rule_props["IN_PORTS"],
+                                                          config_db_connector)):
+                        self.log_warning(
+                            "Ignoring BGP CTRLPLANE ACL '{}' rule with priority {}: "
+                            "ACCEPT on management interface {}".format(
+                                table_name, priority, rule_props["IN_PORTS"]))
+                        continue
+
                     # Apply the rule to the default protocol(s) for this ACL service
                     for ip_protocol in ip_protocols:
                         for dst_port in dst_ports:
@@ -1165,9 +1224,11 @@ class ControlPlaneAclManager(logger.Logger):
         # Numbered neighbors use the peer address family and, when configured,
         # the local address (an IP or an interface resolved through CONFIG_DB).
         # Interface names are BGP unnumbered neighbors. BGP_PEER_GROUP alone
-        # defines no sources; only BGP_PEER_RANGE prefixes are permitted.
+        # defines no sources; BGP_PEER_RANGE (split mode) and
+        # BGP_GLOBALS_LISTEN_PREFIX (unified mode) prefixes are permitted.
         iptables_cmds += self.generate_bgp_neighbor_iptables_commands(namespace, config_db_connector)
         iptables_cmds += self.generate_bgp_peer_range_iptables_commands(namespace, config_db_connector)
+        iptables_cmds += self.generate_bgp_listen_prefix_iptables_commands(namespace, config_db_connector)
 
         # After the approved BGP permits, enforce the management exclusion and
         # the terminal TCP/179 default deny even when no explicit ACL exists.
@@ -1524,7 +1585,8 @@ class ControlPlaneAclManager(logger.Logger):
             # Subscribe to the BGP and interface tables that feed the automatic
             # TCP/179 permits and the ip2me DROP list.
             bgp_subscriber_table_map[namespace] = []
-            for table_name in ([self.BGP_NEIGHBOR, self.BGP_PEER_RANGE, self.BGP_PEER_GROUP] +
+            for table_name in ([self.BGP_NEIGHBOR, self.BGP_PEER_RANGE,
+                                self.BGP_GLOBALS_LISTEN_PREFIX, self.BGP_PEER_GROUP] +
                                self.BGP_INTERFACE_TABLES):
                 subscribe_bgp_table = swsscommon.SubscriberStateTable(acl_db_connector, table_name)
                 sel.addSelectable(subscribe_bgp_table)

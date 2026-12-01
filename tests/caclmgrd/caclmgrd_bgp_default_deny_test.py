@@ -208,6 +208,55 @@ class TestCaclmgrdBgpDefaultDeny(TestCase):
         rules, _ = daemon.get_acl_rules_and_translate_to_iptables_commands('', MockConfigDb())
         return [list(r) for r in rules]
 
+    @patchfs
+    def test_explicit_bgp_accept_on_eth0_is_dropped_at_final_disposition(self, fs):
+        """An explicit BGP ACCEPT with IN_PORTS eth0 must not bypass the deny."""
+        config = dict(_V4_CONFIG)
+        config["ACL_TABLE"] = {
+            "BGP_ACL": {"stage": "INGRESS", "type": "CTRLPLANE", "services": ["BGP"]},
+        }
+        config["ACL_RULE"] = {
+            "BGP_ACL|ALLOW_MGMT": {
+                "PACKET_ACTION": "ACCEPT",
+                "PRIORITY": "9998",
+                "SRC_IP": "203.0.113.0/24",
+                "IN_PORTS": "eth0",
+            },
+        }
+        rules = self._generate(config, fs)
+        self.assertEqual(
+            [r for r in rules if _bgp_input_rule_indexes(
+                [r], 'iptables', 'ACCEPT', source='203.0.113.0/24', ingress='eth0')],
+            [],
+            "explicit BGP ACCEPT on eth0 was emitted: {}".format(rules))
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('203.0.113.5', '10.0.0.1', 'eth0')))
+
+    @patchfs
+    def test_explicit_bgp_drop_with_front_panel_in_ports_still_drops(self, fs):
+        """An explicit DROP with IN_PORTS on a front-panel port remains effective."""
+        config = dict(_V4_CONFIG)
+        config["ACL_TABLE"] = {
+            "BGP_ACL": {"stage": "INGRESS", "type": "CTRLPLANE", "services": ["BGP"]},
+        }
+        config["ACL_RULE"] = {
+            "BGP_ACL|DROP_PEER": {
+                "PACKET_ACTION": "DROP",
+                "PRIORITY": "10",
+                "SRC_IP": "10.0.0.2/32",
+                "IN_PORTS": "Ethernet0",
+            },
+        }
+        rules = self._generate(config, fs)
+        drops = [r for r in rules
+                 if _bgp_input_rule_indexes([r], 'iptables', 'DROP', source='10.0.0.2/32',
+                                            ingress='Ethernet0')]
+        self.assertTrue(drops, "explicit front-panel DROP was not emitted: {}".format(rules))
+        self.assertEqual(drops[0].count('-i'), 1,
+                         "explicit front-panel DROP has duplicate -i: {}".format(drops[0]))
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('10.0.0.2', '10.0.0.1', 'Ethernet0')))
+
     @parameterized.expand(NO_EXPLICIT_ACL_VECTORS)
     @patchfs
     def test_approved_peer_is_accepted_unconfigured_peer_and_mgmt_are_dropped(self, _name, config_db, fs):

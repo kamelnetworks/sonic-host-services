@@ -26,7 +26,8 @@ from tests.common.mock_configdb import MockConfigDb
 STATE_DB_ID = 6
 CONFIG_DB_ID = 4
 EMPTY_POP = ('', None, None)
-BGP_TABLES = ("BGP_NEIGHBOR", "BGP_PEER_RANGE", "BGP_PEER_GROUP")
+BGP_TABLES = ("BGP_NEIGHBOR", "BGP_PEER_RANGE", "BGP_GLOBALS_LISTEN_PREFIX",
+              "BGP_PEER_GROUP")
 INTERFACE_TABLES = ("LOOPBACK_INTERFACE", "INTERFACE", "VLAN_INTERFACE",
                     "PORTCHANNEL_INTERFACE")
 
@@ -106,8 +107,9 @@ class TestCaclmgrdBgpSubscription(TestCase):
     @patch("os.geteuid", return_value=0)
     def test_subscribes_to_bgp_tables(self, mock_geteuid, mock_swsscommon):
         """
-        The per-session BGP permits are read from BGP_NEIGHBOR, BGP_PEER_RANGE
-        and BGP_PEER_GROUP, so the daemon has to subscribe to those tables.
+        The per-session BGP permits are read from BGP_NEIGHBOR, BGP_PEER_RANGE,
+        BGP_GLOBALS_LISTEN_PREFIX and BGP_PEER_GROUP, so the daemon has to
+        subscribe to those tables.
         """
         manager, subscribers = self._run_daemon(mock_swsscommon, {})
         expected = BGP_TABLES + INTERFACE_TABLES
