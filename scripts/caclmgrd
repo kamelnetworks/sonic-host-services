@@ -13,6 +13,7 @@
 try:
     import ipaddress
     import os
+    import re
     import subprocess
     import sys
     import threading
@@ -91,11 +92,19 @@ class ControlPlaneAclManager(logger.Logger):
     MID_PLANE_BRIDGE_TABLE = "MID_PLANE_BRIDGE"
 
     MGMT_VRF_TABLE = "MGMT_VRF_CONFIG"
+    MGMT_INTERFACE_TABLE = "MGMT_INTERFACE"
     VRF_TABLE = "VRF"
 
     BGP_NEIGHBOR = "BGP_NEIGHBOR"
     BGP_PEER_GROUP = "BGP_PEER_GROUP"
     BGP_PEER_RANGE = "BGP_PEER_RANGE"
+    BGP_GLOBALS_LISTEN_PREFIX = "BGP_GLOBALS_LISTEN_PREFIX"
+    BGP_INTERFACE_TABLES = [
+        "LOOPBACK_INTERFACE",
+        "INTERFACE",
+        "VLAN_INTERFACE",
+        "PORTCHANNEL_INTERFACE",
+    ]
 
     # To specify a port range instead of a single port, use iptables format:
     # separate start and end ports with a colon, e.g., "1000:2000"
@@ -679,6 +688,233 @@ class ControlPlaneAclManager(logger.Logger):
                 subprocess.call(insert_cmd)
                 self.log_info("Update DHCP chain: {}".format(' '.join(insert_cmd)))
 
+    def _management_interface_names(self, config_db_connector):
+        """Return interface names that belong to the management plane."""
+        names = {'eth0', 'mgmt'}
+        for key in config_db_connector.get_table(self.MGMT_INTERFACE_TABLE):
+            if _ip_prefix_in_key(key) and len(key) >= 1:
+                names.add(str(key[0]))
+            elif isinstance(key, str):
+                names.add(key.split('|')[0])
+        return names
+
+    def _is_management_interface(self, interface_names, config_db_connector):
+        names = self._management_interface_names(config_db_connector)
+        if isinstance(interface_names, (list, tuple, set)):
+            requested = [str(name).strip() for name in interface_names]
+        else:
+            requested = [name.strip() for name in str(interface_names).split(',')]
+        for name in requested:
+            if name in names or name.split('.')[0] in names:
+                return True
+        return False
+
+    def _add_mgmt_port_exclusion(self, rule):
+        """Add the management-port exclusion when the rule has no -i match.
+
+        iptables accepts only one input-interface option. Explicit BGP ACL
+        ACCEPT rules whose ingress is a management interface are rejected
+        before this helper is called; for non-management ingress the positive
+        -i match already excludes the management port.
+        """
+        if '-i' not in rule:
+            rule.extend(self.exclude_mgmt_port_rule)
+        return rule
+
+    def get_bgp_management_addresses(self, config_db_connector):
+        """Return the management-interface addresses BGP must never reach."""
+        addresses = []
+        raw_values = []
+
+        mgmt_table = config_db_connector.get_table(self.MGMT_INTERFACE_TABLE)
+        for key in mgmt_table:
+            if not _ip_prefix_in_key(key) or len(key) < 2:
+                continue
+            raw_values.append(key[1])
+
+        # Also cover addresses discovered at runtime for the namespace
+        # management port and the per-namespace docker management addresses.
+        for attr in ('namespace_mgmt_ip', 'namespace_mgmt_ipv6'):
+            value = getattr(self, attr, None)
+            if isinstance(value, str):
+                raw_values.append(value)
+        for attr in ('namespace_docker_mgmt_ip', 'namespace_docker_mgmt_ipv6'):
+            values = getattr(self, attr, None)
+            if isinstance(values, dict):
+                raw_values.extend(v for v in values.values() if isinstance(v, str))
+
+        for value in raw_values:
+            try:
+                address = ipaddress.ip_interface(str(value)).ip
+            except (TypeError, ValueError):
+                self.log_warning("Ignoring malformed management address '{}'".format(value))
+                continue
+            if address not in addresses:
+                addresses.append(address)
+        return addresses
+
+    def generate_bgp_default_deny_iptables_commands(self, namespace, config_db_connector):
+        """Enforce Decision #38 default deny for TCP/179.
+
+        The management denies and the terminal DROP are emitted after all
+        approved BGP permits, so earlier explicit ACL ACCEPTs cannot open the
+        management port and an unconfigured peer falls through to DROP even
+        when no explicit control-plane ACL exists.
+        """
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+
+        # BGP never runs on the management port, regardless of source.
+        for binary in ('iptables', 'ip6tables'):
+            commands.append(prefix + [
+                binary, '-A', 'INPUT', '-i', 'eth0',
+                '-p', 'tcp', '--dport', '179', '-j', 'DROP',
+            ])
+
+        # Also deny BGP addressed to management-interface IPs arriving on a
+        # front-panel port (the ip2me rules do not cover these addresses).
+        for address in self.get_bgp_management_addresses(config_db_connector):
+            binary = 'iptables' if address.version == 4 else 'ip6tables'
+            commands.append(prefix + [
+                binary, '-A', 'INPUT', '-d', str(address),
+                '-p', 'tcp', '--dport', '179', '-j', 'DROP',
+            ])
+
+        # Terminal TCP/179 deny: only the approved permits above may accept.
+        for binary in ('iptables', 'ip6tables'):
+            commands.append(prefix + [
+                binary, '-A', 'INPUT', '-p', 'tcp', '--dport', '179', '-j', 'DROP',
+            ])
+        return commands
+
+    def get_bgp_interface_addresses(self, config_db_connector, interface_name):
+        """Return the addresses configured on an interface in CONFIG_DB."""
+        addresses = []
+        for table_name in self.BGP_INTERFACE_TABLES:
+            table = config_db_connector.get_table(table_name)
+            if not table:
+                continue
+            for key in table:
+                if not _ip_prefix_in_key(key) or len(key) < 2:
+                    continue
+                iface_name, iface_cidr = key[0], key[1]
+                if iface_name != interface_name:
+                    continue
+                try:
+                    iface = ipaddress.ip_interface(iface_cidr)
+                except (TypeError, ValueError):
+                    self.log_warning("Ignoring malformed address '{}' on interface '{}'"
+                                     .format(iface_cidr, iface_name))
+                    continue
+                if iface.ip not in addresses:
+                    addresses.append(iface.ip)
+        return addresses
+
+    def generate_bgp_neighbor_iptables_commands(self, namespace, config_db_connector):
+        """Build the automatic TCP/179 permits for configured BGP neighbors."""
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        for key, config in config_db_connector.get_table(self.BGP_NEIGHBOR).items():
+            config = config or {}
+            peer = key[-1] if isinstance(key, tuple) else key
+            try:
+                peer_network = ipaddress.ip_network(str(peer), strict=False)
+            except (TypeError, ValueError):
+                # An interface name is a BGP unnumbered neighbor. Only real
+                # port, port-channel and VLAN names may become an -i match;
+                # garbage keys are logged and skipped.
+                interface_name = str(peer)
+                if not re.match(r'^(?:Ethernet|PortChannel|Vlan)\d+$', interface_name):
+                    self.log_warning("Ignoring BGP_NEIGHBOR '{}': not an IP address or a valid "
+                                     "unnumbered interface name".format(key))
+                    continue
+                rule = prefix + [
+                    'ip6tables', '-A', 'INPUT', '-i', interface_name,
+                    '-s', 'fe80::/10', '-d', 'fe80::/10',
+                    '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+                ]
+                # The positive interface match already excludes eth0; adding
+                # another -i would be rejected by iptables.
+                commands.append(self._add_mgmt_port_exclusion(rule))
+                continue
+
+            binary = 'iptables' if peer_network.version == 4 else 'ip6tables'
+            local_ip = config.get('local_addr')
+            local_matches = [[]]
+            if local_ip:
+                try:
+                    local_network = ipaddress.ip_network(str(local_ip), strict=False)
+                except (TypeError, ValueError):
+                    # local_addr may name an interface instead of an address.
+                    local_addresses = self.get_bgp_interface_addresses(config_db_connector, str(local_ip))
+                    local_matches = [['-d', str(addr)] for addr in local_addresses
+                                     if addr.version == peer_network.version]
+                    if not local_matches:
+                        self.log_warning("Unable to resolve local_addr '{}' for BGP neighbor '{}'"
+                                         .format(local_ip, key))
+                        continue
+                else:
+                    if local_network.version != peer_network.version:
+                        self.log_warning("Inconsistent IP address types on BGP neighbor '{}'".format(key))
+                        continue
+                    local_matches = [['-d', str(local_ip)]]
+
+            for local_match in local_matches:
+                rule = prefix + [binary, '-A', 'INPUT', '-s', str(peer)] + local_match + [
+                    '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+                ]
+                commands.append(self._add_mgmt_port_exclusion(rule))
+        return commands
+
+    def generate_bgp_peer_range_iptables_commands(self, namespace, config_db_connector):
+        """Build TCP/179 permits for every prefix in BGP_PEER_RANGE."""
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        for key, config in config_db_connector.get_table(self.BGP_PEER_RANGE).items():
+            ip_ranges = (config or {}).get('ip_range', [])
+            if isinstance(ip_ranges, str):
+                ip_ranges = [ip_ranges]
+            if not ip_ranges:
+                continue
+            for ip_range in ip_ranges:
+                try:
+                    network = ipaddress.ip_network(str(ip_range), strict=False)
+                except (TypeError, ValueError):
+                    self.log_warning("Ignoring malformed BGP_PEER_RANGE '{}' ip_range '{}'"
+                                     .format(key, ip_range))
+                    continue
+                binary = 'iptables' if network.version == 4 else 'ip6tables'
+                rule = prefix + [
+                    binary, '-A', 'INPUT', '-s', str(ip_range),
+                    '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+                ]
+                commands.append(self._add_mgmt_port_exclusion(rule))
+        return commands
+
+    def generate_bgp_listen_prefix_iptables_commands(self, namespace, config_db_connector):
+        """Build TCP/179 permits for frrcfgd dynamic-listen prefixes.
+
+        In unified mode frrcfgd reads dynamic neighbors from
+        BGP_GLOBALS_LISTEN_PREFIX (key ``vrf|prefix``), not BGP_PEER_RANGE.
+        """
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
+        for key in config_db_connector.get_table(self.BGP_GLOBALS_LISTEN_PREFIX):
+            ip_prefix = key[-1] if isinstance(key, tuple) else str(key).split('|')[-1]
+            try:
+                network = ipaddress.ip_network(str(ip_prefix), strict=False)
+            except (TypeError, ValueError):
+                self.log_warning("Ignoring malformed BGP_GLOBALS_LISTEN_PREFIX '{}'"
+                                 .format(key))
+                continue
+            binary = 'iptables' if network.version == 4 else 'ip6tables'
+            rule = prefix + [
+                binary, '-A', 'INPUT', '-s', str(ip_prefix),
+                '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
+            ]
+            commands.append(self._add_mgmt_port_exclusion(rule))
+        return commands
+
     def get_acl_rules_and_translate_to_iptables_commands(self, namespace, config_db_connector):
         """
         Retrieves current ACL tables and rules from Config DB, translates
@@ -783,51 +1019,6 @@ class ControlPlaneAclManager(logger.Logger):
         # Add iptables/ip6tables commands to allow all incoming IPv6 DHCP packets
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-p', 'udp', '--dport', '546:547', '-j', 'ACCEPT'])
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-p', 'udp', '--dport', '546:547', '-j', 'ACCEPT'])
-
-        # Add iptables/ip6tables commands to allow relevant incoming BGP traffic
-        # TODO: Break this out to a new function to aid writing unit tests
-        #
-        # This supports the following configurations:
-        # - IPv4 neighbors w/ and w/o specified IPv4 source
-        # - IPv6 neighbors w/ and w/o specified IPv6 source
-        # - BGP Unnumbered, i.e. interface bound neighbors using link-local IPv6
-        for key, config in config_db_connector.get_table(self.BGP_NEIGHBOR).items():
-            # Format can either be VRF|Peer or just Peer (older format)
-            # Peer can be either a IPv4, IPv6, or an interface name.
-            # Treat it as a potential CIDR to allow for e.g. dynamic BGP neighbors,
-            # and if it does not parse then use it as an interface.
-            peer = key[-1] if isinstance(key, tuple) else key
-            name = config.get('name', 'unnamed')
-            local_ip = config.get('local_addr', None)
-            local_network = None
-            local_match = []
-            if local_ip is not None:
-                # Use network to aid comparision between peer and local network object
-                local_network = ipaddress.ip_network(local_ip)
-                local_match = ['-d', local_ip]
-            try:
-                peer_network = ipaddress.ip_network(peer, strict=False)
-                if local_network is not None and peer_network.__class__ != local_network.__class__:
-                    self.log_warning("Inconsistent IP address types on BGP neighbor '{}'".format(key))
-                    continue
-                # Treat as IPv4/IPv6 address source
-                peer_match = ['-s', peer]
-            except ValueError:
-                # Treat as incoming interface for BGP Unnumbered
-                peer_match = ['-i', peer]
-                local_network = ipaddress.ip_network('fe80::/10')
-                local_match = ['-d', 'fe80::/10']
-            if isinstance(local_network, ipaddress.IPv4Network):
-                iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT'] + peer_match + local_match + ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
-            elif isinstance(local_network, ipaddress.IPv6Network):
-                iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT'] + peer_match + local_match + ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
-            else:
-                self.log_warning("Unrecognized IP address type on BGP neighbor '{}'".format(key))
-
-        # TODO: BGP_PEER_RANGE and BGP_PEER_GROUP is not implemented yet, so if they are defined allow BGP from everyone
-        if config_db_connector.get_table(self.BGP_PEER_RANGE) or config_db_connector.get_table(self.BGP_PEER_GROUP):
-            iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
-            iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
 
         # Add ip6tables commands to disable connection tracking for icmpv6 traffic
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-t', 'raw', '-A', 'PREROUTING', '-p', 'ipv6-icmp', '-j', 'NOTRACK'])
@@ -955,6 +1146,20 @@ class ControlPlaneAclManager(logger.Logger):
                         self.log_error("ACL rule does not contain PACKET_ACTION property")
                         continue
 
+                    # Decision #38 point 3: an explicit BGP ACCEPT can never
+                    # open the management port. Skip it rather than emitting an
+                    # ACCEPT that would match before the management deny.
+                    if (acl_service == "BGP" and
+                            rule_props["PACKET_ACTION"] == "ACCEPT" and
+                            rule_props.get("IN_PORTS") and
+                            self._is_management_interface(rule_props["IN_PORTS"],
+                                                          config_db_connector)):
+                        self.log_warning(
+                            "Ignoring BGP CTRLPLANE ACL '{}' rule with priority {}: "
+                            "ACCEPT on management interface {}".format(
+                                table_name, priority, rule_props["IN_PORTS"]))
+                        continue
+
                     # Apply the rule to the default protocol(s) for this ACL service
                     for ip_protocol in ip_protocols:
                         for dst_port in dst_ports:
@@ -998,6 +1203,13 @@ class ControlPlaneAclManager(logger.Logger):
                                 if tcp_flags_mask > 0:
                                     rule_cmd += ["--tcp-flags", "{}".format(self.parse_int_to_tcp_flags(tcp_flags_mask)), "{}".format(self.parse_int_to_tcp_flags(tcp_flags))]
 
+                            # A BGP CTRLPLANE ACL is emitted before the automatic
+                            # session permits and cannot open the management
+                            # port. Keep an explicit IN_PORTS match instead of
+                            # appending a second (rejected) -i option.
+                            if acl_service == "BGP":
+                                self._add_mgmt_port_exclusion(rule_cmd)
+
                             # Append the packet action as the jump target
                             rule_cmd += ["-j", "{}".format(rule_props["PACKET_ACTION"])]
 
@@ -1006,6 +1218,21 @@ class ControlPlaneAclManager(logger.Logger):
 
 
                 service_to_source_ip_map.update({ acl_service:{ "ipv4":ipv4_src_ip_set, "ipv6":ipv6_src_ip_set } })
+
+        # Emit explicit BGP CTRLPLANE ACL rules first (above), then the automatic
+        # per-session permits, so a configured BGP ACL DROP wins for that source.
+        # Numbered neighbors use the peer address family and, when configured,
+        # the local address (an IP or an interface resolved through CONFIG_DB).
+        # Interface names are BGP unnumbered neighbors. BGP_PEER_GROUP alone
+        # defines no sources; BGP_PEER_RANGE (split mode) and
+        # BGP_GLOBALS_LISTEN_PREFIX (unified mode) prefixes are permitted.
+        iptables_cmds += self.generate_bgp_neighbor_iptables_commands(namespace, config_db_connector)
+        iptables_cmds += self.generate_bgp_peer_range_iptables_commands(namespace, config_db_connector)
+        iptables_cmds += self.generate_bgp_listen_prefix_iptables_commands(namespace, config_db_connector)
+
+        # After the approved BGP permits, enforce the management exclusion and
+        # the terminal TCP/179 default deny even when no explicit ACL exists.
+        iptables_cmds += self.generate_bgp_default_deny_iptables_commands(namespace, config_db_connector)
 
         # Add iptables commands to block ip2me traffic
         iptables_cmds += self.generate_block_ip2me_traffic_iptables_commands(namespace, config_db_connector)
@@ -1329,6 +1556,10 @@ class ControlPlaneAclManager(logger.Logger):
         config_db_subscriber_table_map = {}
         # Map of Namespace <--> VRF table subscriber; the rules carry one localhost ACCEPT pair per VRF
         vrf_subscriber_table_map = {}
+        # Map of Namespace <--> BGP/interface table subscribers. These keys can
+        # contain '|' (for example a VRF-qualified neighbor), so they must not
+        # go through the ACL_RULE handler.
+        bgp_subscriber_table_map = {}
 
         # Loop through all asic namespaces (if present) and host namespace (DEFAULT_NAMESPACE)
         for namespace in list(self.config_db_map.keys()):
@@ -1351,6 +1582,15 @@ class ControlPlaneAclManager(logger.Logger):
             subscribe_vrf_table = swsscommon.SubscriberStateTable(acl_db_connector, self.VRF_TABLE)
             sel.addSelectable(subscribe_vrf_table)
             vrf_subscriber_table_map[namespace] = subscribe_vrf_table
+            # Subscribe to the BGP and interface tables that feed the automatic
+            # TCP/179 permits and the ip2me DROP list.
+            bgp_subscriber_table_map[namespace] = []
+            for table_name in ([self.BGP_NEIGHBOR, self.BGP_PEER_RANGE,
+                                self.BGP_GLOBALS_LISTEN_PREFIX, self.BGP_PEER_GROUP] +
+                               self.BGP_INTERFACE_TABLES):
+                subscribe_bgp_table = swsscommon.SubscriberStateTable(acl_db_connector, table_name)
+                sel.addSelectable(subscribe_bgp_table)
+                bgp_subscriber_table_map[namespace].append(subscribe_bgp_table)
 
         # Get the ACL rule table seprator
         acl_rule_table_seprator = subscribe_acl_rule_table.getTableNameSeparator()
@@ -1478,6 +1718,18 @@ class ControlPlaneAclManager(logger.Logger):
                                           .format(key, namespace, acl_table))
                         elif acl_table_entry.get("type") == self.ACL_TABLE_TYPE_CTRLPLANE:
                             ctrl_plane_acl_notification.add(namespace)
+
+            # A BGP or interface table change alters the automatic BGP permits
+            # and/or the ip2me DROP list, so rebuild through the same debounce
+            # path as control plane ACL changes.
+            for table in bgp_subscriber_table_map[namespace]:
+                while True:
+                    key, op, fvs = table.pop()
+                    if not key:
+                        break
+                    self.log_info("BGP/interface table entry '{}' {} in namespace '{}', rebuilding rules"
+                                  .format(key, op, namespace))
+                    ctrl_plane_acl_notification.add(namespace)
 
             # Update the Control Plane ACL of the namespace that got config db acl table event
             for namespace in ctrl_plane_acl_notification:
