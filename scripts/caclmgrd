@@ -1582,11 +1582,12 @@ class ControlPlaneAclManager(logger.Logger):
             subscribe_vrf_table = swsscommon.SubscriberStateTable(acl_db_connector, self.VRF_TABLE)
             sel.addSelectable(subscribe_vrf_table)
             vrf_subscriber_table_map[namespace] = subscribe_vrf_table
-            # Subscribe to the BGP and interface tables that feed the automatic
-            # TCP/179 permits and the ip2me DROP list.
+            # Subscribe to the tables that feed BGP permits, management denies,
+            # and the ip2me DROP list.
             bgp_subscriber_table_map[namespace] = []
             for table_name in ([self.BGP_NEIGHBOR, self.BGP_PEER_RANGE,
-                                self.BGP_GLOBALS_LISTEN_PREFIX, self.BGP_PEER_GROUP] +
+                                self.BGP_GLOBALS_LISTEN_PREFIX, self.BGP_PEER_GROUP,
+                                self.MGMT_INTERFACE_TABLE] +
                                self.BGP_INTERFACE_TABLES):
                 subscribe_bgp_table = swsscommon.SubscriberStateTable(acl_db_connector, table_name)
                 sel.addSelectable(subscribe_bgp_table)

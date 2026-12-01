@@ -155,4 +155,20 @@ CACLMGRD_BGP_SUBSCRIPTION_TEST_VECTOR = [
             "regenerates": True,
         },
     ],
+    [
+        "MGMT_INTERFACE_SET",
+        {
+            "table": "MGMT_INTERFACE",
+            "event": ("eth0|192.0.2.10/24", "SET", [("gwaddr", "192.0.2.1")]),
+            "regenerates": True,
+        },
+    ],
+    [
+        "MGMT_INTERFACE_DEL",
+        {
+            "table": "MGMT_INTERFACE",
+            "event": ("eth0|192.0.2.10/24", "DEL", []),
+            "regenerates": True,
+        },
+    ],
 ]

@@ -1,6 +1,7 @@
 import os
 import sys
 import swsscommon
+from itertools import chain, repeat
 from unittest.mock import call, patch, MagicMock
 from unittest import TestCase, mock
 from tests.common.mock_configdb import MockConfigDb
@@ -229,8 +230,9 @@ class TestCaclmgrd(TestCase):
         ]
         # The BGP and interface subscribers share the same mock and are drained
         # after the ACL subscribers; give each one an empty pop.
-        pop_values += [("", None, None)] * 8
-        mock_swsscommon.SubscriberStateTable.return_value.pop.side_effect = pop_values
+        mock_swsscommon.SubscriberStateTable.return_value.pop.side_effect = chain(
+            pop_values, repeat(("", None, None))
+        )
         mock_swsscommon.CastSelectableToRedisSelectObj.return_value.getDbConnector.return_value.getNamespace.return_value = ""
         # Exactly one select() iteration; the second getDbId() raises StopIteration
         # and ends run().
