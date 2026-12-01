@@ -24,12 +24,13 @@ NS_PREFIX = ['ip', 'netns', 'exec']
 
 class Packet(object):
     """A synthetic inbound packet, as iptables' INPUT chain would see it."""
-    def __init__(self, src, dst, iif, proto='tcp', dport=179, ctstate='NEW'):
+    def __init__(self, src, dst, iif, proto='tcp', dport=179, ctstate='NEW', sport=None):
         self.src = ipaddress.ip_address(src)
         self.dst = ipaddress.ip_address(dst)
         self.iif = iif
         self.proto = proto
         self.dport = dport
+        self.sport = sport
         self.ctstate = ctstate
 
     @property
@@ -71,9 +72,19 @@ def _rule_matches(rule, packet):
             hi = hi or lo
             hit = packet.dport is not None and int(lo) <= packet.dport <= int(hi)
             consumed = 2
-        elif tok in ('--dports', '--sports'):
+        elif tok == '--sport':
+            lo, _, hi = arg().partition(':')
+            hi = hi or lo
+            hit = packet.sport is not None and int(lo) <= packet.sport <= int(hi)
+            consumed = 2
+        elif tok == '--dports':
             hit = packet.dport is not None and any(
                 int(p.partition(':')[0]) <= packet.dport <= int((p.partition(':')[2] or p.partition(':')[0]))
+                for p in arg().split(','))
+            consumed = 2
+        elif tok == '--sports':
+            hit = packet.sport is not None and any(
+                int(p.partition(':')[0]) <= packet.sport <= int((p.partition(':')[2] or p.partition(':')[0]))
                 for p in arg().split(','))
             consumed = 2
         elif tok == '--ctstate':
@@ -273,22 +284,170 @@ class TestCaclmgrdBgpDefaultDeny(TestCase):
         self.assertEqual('DROP', input_chain_verdict(rules, Packet(unapproved, local, 'Ethernet0')),
                          "unconfigured peer must hit the terminal TCP/179 DROP")
         self.assertEqual('DROP', input_chain_verdict(rules, Packet(peer, local, 'eth0')),
-                         "an approved peer must not be accepted on the management port")
+                         "an approved peer must not be accepted on eth0")
+        self.assertEqual('DROP', input_chain_verdict(rules, Packet(peer, local, 'mgmt')),
+                         "an approved peer must not be accepted on the mgmt VRF device")
         self.assertEqual('DROP', input_chain_verdict(rules, Packet(peer, mgmt, 'Ethernet0')),
                          "TCP/179 to a management address must be dropped")
 
         permit_indexes = _bgp_input_rule_indexes(rules, binary, 'ACCEPT', source=peer)
-        mgmt_port_deny = _bgp_input_rule_indexes(rules, binary, 'DROP', ingress='eth0')
+        mgmt_eth0_deny = _bgp_input_rule_indexes(rules, binary, 'DROP', ingress='eth0')
+        mgmt_vrf_deny = _bgp_input_rule_indexes(rules, binary, 'DROP', ingress='mgmt')
         mgmt_addr_deny = _bgp_input_rule_indexes(rules, binary, 'DROP', source=None)
         terminal_drop = [i for i in _bgp_input_rule_indexes(rules, binary, 'DROP')
                          if '-s' not in rules[i] and '-d' not in rules[i] and '-i' not in rules[i]]
         self.assertTrue(permit_indexes, "no automatic TCP/179 permit for {}".format(peer))
-        self.assertTrue(mgmt_port_deny, "no BGP management-port deny")
+        self.assertTrue(mgmt_eth0_deny, "no BGP eth0 management-port deny")
+        self.assertTrue(mgmt_vrf_deny, "no BGP mgmt VRF management-port deny")
         self.assertTrue(terminal_drop, "no terminal TCP/179 DROP")
-        self.assertLess(max(permit_indexes), min(mgmt_port_deny),
-                        "management-port deny must follow all approved BGP permits")
+        self.assertLess(max(mgmt_eth0_deny), min(permit_indexes),
+                        "eth0 management deny must precede all BGP permits")
+        self.assertLess(max(mgmt_vrf_deny), min(permit_indexes),
+                        "mgmt VRF deny must precede all BGP permits")
         self.assertLess(max(permit_indexes), min(terminal_drop),
                         "terminal TCP/179 DROP must follow all approved BGP permits")
         self.assertTrue(
             any('-d' in rules[i] and mgmt in rules[i] for i in mgmt_addr_deny),
             "no BGP management-address deny for {} in: {}".format(mgmt, rules))
+
+    @parameterized.expand([
+        ["IPv6 mgmt VRF enabled, BGP_PEER_RANGE covers mgmt /64", True, True],
+        ["IPv6 mgmt VRF disabled, BGP_PEER_RANGE covers mgmt /64", True, False],
+        ["IPv4 mgmt VRF enabled, BGP_PEER_RANGE covers mgmt /24", False, True],
+        ["IPv4 mgmt VRF disabled, BGP_PEER_RANGE covers mgmt /24", False, False],
+    ])
+    @patchfs
+    def test_bgp_peer_range_covering_mgmt_subnet_still_drops_eth0_and_mgmt(
+            self, _name, is_v6, mgmt_vrf_enabled, fs):
+        """A BGP_PEER_RANGE covering the mgmt subnet must never accept on mgmt or eth0."""
+        if is_v6:
+            peer_range = "2001:db8:200::/64"
+            src = "2001:db8:200::44"
+            mgmt_dst = "2001:db8:200::200"
+            front_dst = "fc00::1"
+            config = dict(_V6_CONFIG)
+        else:
+            peer_range = "172.18.0.0/24"
+            src = "172.18.0.44"
+            mgmt_dst = "172.18.0.100"
+            front_dst = "10.0.0.1"
+            config = dict(_V4_CONFIG)
+
+        config["BGP_PEER_RANGE"] = {
+            "MGMT_OVERLAP": {"name": "MGMT_OVERLAP", "ip_range": [peer_range]},
+        }
+        if mgmt_vrf_enabled:
+            config["MGMT_VRF_CONFIG"] = {"vrf_global": {"mgmtVrfEnabled": "true"}}
+        else:
+            config["MGMT_VRF_CONFIG"] = {"vrf_global": {"mgmtVrfEnabled": "false"}}
+
+        rules = self._generate(config, fs)
+
+        # Both mgmt (VRF master seen by INPUT when enslaved) and eth0 must DROP,
+        # regardless of whether MGMT_VRF_CONFIG is enabled or disabled.
+        self.assertEqual('DROP', input_chain_verdict(rules, Packet(src, mgmt_dst, 'mgmt')))
+        self.assertEqual('DROP', input_chain_verdict(rules, Packet(src, front_dst, 'mgmt')))
+        self.assertEqual('DROP', input_chain_verdict(rules, Packet(src, mgmt_dst, 'eth0')))
+        self.assertEqual('DROP', input_chain_verdict(rules, Packet(src, front_dst, 'eth0')))
+        # Even on a front-panel port, TCP/179 destined to a management IP must DROP.
+        self.assertEqual('DROP', input_chain_verdict(rules, Packet(src, mgmt_dst, 'Ethernet0')))
+        # Legitimate front-panel traffic to a non-management IP in the range still passes.
+        self.assertEqual('ACCEPT', input_chain_verdict(rules, Packet(src, front_dst, 'Ethernet0')))
+
+    @parameterized.expand([
+        ["IPv4 BGP ACL DROP blocks inbound and switch-initiated outbound sessions", False],
+        ["IPv6 BGP ACL DROP blocks inbound and switch-initiated outbound sessions", True],
+    ])
+    @patchfs
+    def test_bgp_acl_drop_blocks_established_and_outbound_sessions_only(self, _name, is_v6, fs):
+        """A BGP ACL DROP must beat conntrack ESTABLISHED for both dport 179 and sport 179."""
+        if is_v6:
+            config = dict(_V6_CONFIG)
+            config["BGP_NEIGHBOR"] = {
+                "fc00::2": {"name": "culled", "asn": "65001", "local_addr": "fc00::1"},
+                "fc00::3": {"name": "healthy", "asn": "65002", "local_addr": "fc00::1"},
+            }
+            peer, other_peer, local = "fc00::2", "fc00::3", "fc00::1"
+            src_key, src_val = "SRC_IPV6", "fc00::2/128"
+        else:
+            config = dict(_V4_CONFIG)
+            config["BGP_NEIGHBOR"] = {
+                "10.0.0.2": {"name": "culled", "asn": "65001", "local_addr": "10.0.0.1"},
+                "10.0.0.3": {"name": "healthy", "asn": "65002", "local_addr": "10.0.0.1"},
+            }
+            peer, other_peer, local = "10.0.0.2", "10.0.0.3", "10.0.0.1"
+            src_key, src_val = "SRC_IP", "10.0.0.2/32"
+
+        # Without the BGP ACL DROP, switch-initiated outbound BGP replies are accepted.
+        rules_no_drop = self._generate(config, fs)
+        self.assertEqual('ACCEPT', input_chain_verdict(
+            rules_no_drop, Packet(peer, local, 'Ethernet0', sport=179, dport=49152, ctstate='ESTABLISHED')))
+
+        config["ACL_TABLE"] = {
+            "BGP_ACL": {"stage": "INGRESS", "type": "CTRLPLANE", "services": ["BGP"]},
+        }
+        config["ACL_RULE"] = {
+            "BGP_ACL|DROP_PEER": {
+                "PACKET_ACTION": "DROP",
+                "PRIORITY": "10",
+                src_key: src_val,
+            },
+        }
+        rules = self._generate(config, fs)
+
+        # Peer-initiated inbound SYN (NEW) and already-established inbound traffic: DROP.
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet(peer, local, 'Ethernet0', sport=54321, dport=179, ctstate='NEW')))
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet(peer, local, 'Ethernet0', sport=54321, dport=179, ctstate='ESTABLISHED')))
+        # Switch-initiated outbound session reply from peer:179 (ESTABLISHED): DROP.
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet(peer, local, 'Ethernet0', sport=179, dport=49152, ctstate='ESTABLISHED')))
+
+        # Conntrack ESTABLISHED accept still holds for non-BGP traffic from the same peer.
+        self.assertEqual('ACCEPT', input_chain_verdict(
+            rules, Packet(peer, local, 'Ethernet0', sport=22, dport=49152, ctstate='ESTABLISHED')))
+        # Unculled BGP peers still work in both directions.
+        self.assertEqual('ACCEPT', input_chain_verdict(
+            rules, Packet(other_peer, local, 'Ethernet0', sport=54321, dport=179, ctstate='NEW')))
+        self.assertEqual('ACCEPT', input_chain_verdict(
+            rules, Packet(other_peer, local, 'Ethernet0', sport=179, dport=49152, ctstate='ESTABLISHED')))
+
+    @patchfs
+    def test_bgp_acl_higher_priority_accept_beats_lower_priority_drop_both_directions(self, fs):
+        """Intra-table priority is preserved when ACCEPT precedes DROP in a BGP ACL."""
+        config = dict(_V4_CONFIG)
+        config["ACL_TABLE"] = {
+            "BGP_ACL": {"stage": "INGRESS", "type": "CTRLPLANE", "services": ["BGP"]},
+        }
+        config["ACL_RULE"] = {
+            "BGP_ACL|ALLOW_ONE": {
+                "PACKET_ACTION": "ACCEPT",
+                "PRIORITY": "9998",
+                "SRC_IP": "10.0.0.2/32",
+            },
+            "BGP_ACL|DROP_SUBNET": {
+                "PACKET_ACTION": "DROP",
+                "PRIORITY": "9990",
+                "SRC_IP": "10.0.0.0/24",
+            },
+        }
+        rules = self._generate(config, fs)
+
+        # Higher-priority ACCEPT peer works in both directions, but unsolicited NEW from sport 179 does not.
+        self.assertEqual('ACCEPT', input_chain_verdict(
+            rules, Packet('10.0.0.2', '10.0.0.1', 'Ethernet0', sport=54321, dport=179, ctstate='NEW')))
+        self.assertEqual('ACCEPT', input_chain_verdict(
+            rules, Packet('10.0.0.2', '10.0.0.1', 'Ethernet0', sport=179, dport=49152, ctstate='ESTABLISHED')))
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('10.0.0.2', '10.0.0.1', 'Ethernet0', sport=179, dport=49152, ctstate='NEW')))
+        # Even the higher-priority ACCEPT must never open eth0 or mgmt.
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('10.0.0.2', '10.0.0.1', 'mgmt', sport=54321, dport=179, ctstate='NEW')))
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('10.0.0.2', '10.0.0.1', 'eth0', sport=54321, dport=179, ctstate='NEW')))
+        # Other peers in the dropped subnet stay down in both directions.
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('10.0.0.3', '10.0.0.1', 'Ethernet0', sport=54321, dport=179, ctstate='NEW')))
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('10.0.0.3', '10.0.0.1', 'Ethernet0', sport=179, dport=49152, ctstate='ESTABLISHED')))

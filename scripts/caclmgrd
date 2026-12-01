@@ -688,6 +688,13 @@ class ControlPlaneAclManager(logger.Logger):
                 subprocess.call(insert_cmd)
                 self.log_info("Update DHCP chain: {}".format(' '.join(insert_cmd)))
 
+    def _is_mgmt_vrf_enabled(self, config_db_connector):
+        """Return True if MGMT_VRF_CONFIG|vrf_global enables the management VRF."""
+        # ConfigDB stores booleans as the strings "true"/"false"; compare, don't test truthiness
+        return config_db_connector.get_entry(
+            self.MGMT_VRF_TABLE, "vrf_global"
+        ).get("mgmtVrfEnabled", "false") == "true"
+
     def _management_interface_names(self, config_db_connector):
         """Return interface names that belong to the management plane."""
         names = {'eth0', 'mgmt'}
@@ -709,16 +716,24 @@ class ControlPlaneAclManager(logger.Logger):
                 return True
         return False
 
-    def _add_mgmt_port_exclusion(self, rule):
+    def _add_mgmt_port_exclusion(self, rule, config_db_connector=None):
         """Add the management-port exclusion when the rule has no -i match.
 
         iptables accepts only one input-interface option. Explicit BGP ACL
         ACCEPT rules whose ingress is a management interface are rejected
         before this helper is called; for non-management ingress the positive
-        -i match already excludes the management port.
+        -i match already excludes the management port. When the management VRF
+        is enabled, INPUT sees the VRF master ('mgmt') instead of 'eth0', so
+        the negated interface match targets 'mgmt'. Explicit early DROP rules
+        for every management interface (both 'eth0' and 'mgmt') are also
+        emitted before all BGP permits.
         """
         if '-i' not in rule:
-            rule.extend(self.exclude_mgmt_port_rule)
+            if (config_db_connector is not None and
+                    self._is_mgmt_vrf_enabled(config_db_connector)):
+                rule.extend(['!', '-i', 'mgmt'])
+            else:
+                rule.extend(self.exclude_mgmt_port_rule)
         return rule
 
     def get_bgp_management_addresses(self, config_db_connector):
@@ -753,23 +768,27 @@ class ControlPlaneAclManager(logger.Logger):
                 addresses.append(address)
         return addresses
 
-    def generate_bgp_default_deny_iptables_commands(self, namespace, config_db_connector):
-        """Enforce Decision #38 default deny for TCP/179.
+    def generate_bgp_mgmt_deny_iptables_commands(self, namespace, config_db_connector):
+        """Unconditionally deny TCP/179 on every management interface and address.
 
-        The management denies and the terminal DROP are emitted after all
-        approved BGP permits, so earlier explicit ACL ACCEPTs cannot open the
-        management port and an unconfigured peer falls through to DROP even
-        when no explicit control-plane ACL exists.
+        Emitted before all BGP permits (explicit CTRLPLANE ACLs and automatic
+        session/range permits) and before ESTABLISHED,RELATED. Because iptables
+        accepts only one -i flag per rule, a single negated -i on a permit
+        cannot exclude both 'eth0' and the management VRF master 'mgmt';
+        explicit early DROPs cover every management interface whether
+        MGMT_VRF_CONFIG is enabled or not.
         """
         commands = []
         prefix = self.iptables_cmd_ns_prefix[namespace]
 
-        # BGP never runs on the management port, regardless of source.
-        for binary in ('iptables', 'ip6tables'):
-            commands.append(prefix + [
-                binary, '-A', 'INPUT', '-i', 'eth0',
-                '-p', 'tcp', '--dport', '179', '-j', 'DROP',
-            ])
+        # BGP never runs on any management interface (eth0, mgmt VRF master, or
+        # any configured MGMT_INTERFACE), regardless of source.
+        for mgmt_intf in sorted(self._management_interface_names(config_db_connector)):
+            for binary in ('iptables', 'ip6tables'):
+                commands.append(prefix + [
+                    binary, '-A', 'INPUT', '-i', mgmt_intf,
+                    '-p', 'tcp', '--dport', '179', '-j', 'DROP',
+                ])
 
         # Also deny BGP addressed to management-interface IPs arriving on a
         # front-panel port (the ip2me rules do not cover these addresses).
@@ -779,6 +798,16 @@ class ControlPlaneAclManager(logger.Logger):
                 binary, '-A', 'INPUT', '-d', str(address),
                 '-p', 'tcp', '--dport', '179', '-j', 'DROP',
             ])
+        return commands
+
+    def generate_bgp_default_deny_iptables_commands(self, namespace, config_db_connector):
+        """Enforce Decision #38 terminal default deny for TCP/179.
+
+        Emitted after all approved BGP permits so an unconfigured peer falls
+        through to DROP even when no explicit control-plane ACL exists.
+        """
+        commands = []
+        prefix = self.iptables_cmd_ns_prefix[namespace]
 
         # Terminal TCP/179 deny: only the approved permits above may accept.
         for binary in ('iptables', 'ip6tables'):
@@ -835,7 +864,7 @@ class ControlPlaneAclManager(logger.Logger):
                 ]
                 # The positive interface match already excludes eth0; adding
                 # another -i would be rejected by iptables.
-                commands.append(self._add_mgmt_port_exclusion(rule))
+                commands.append(self._add_mgmt_port_exclusion(rule, config_db_connector))
                 continue
 
             binary = 'iptables' if peer_network.version == 4 else 'ip6tables'
@@ -863,7 +892,7 @@ class ControlPlaneAclManager(logger.Logger):
                 rule = prefix + [binary, '-A', 'INPUT', '-s', str(peer)] + local_match + [
                     '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
                 ]
-                commands.append(self._add_mgmt_port_exclusion(rule))
+                commands.append(self._add_mgmt_port_exclusion(rule, config_db_connector))
         return commands
 
     def generate_bgp_peer_range_iptables_commands(self, namespace, config_db_connector):
@@ -888,7 +917,7 @@ class ControlPlaneAclManager(logger.Logger):
                     binary, '-A', 'INPUT', '-s', str(ip_range),
                     '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
                 ]
-                commands.append(self._add_mgmt_port_exclusion(rule))
+                commands.append(self._add_mgmt_port_exclusion(rule, config_db_connector))
         return commands
 
     def generate_bgp_listen_prefix_iptables_commands(self, namespace, config_db_connector):
@@ -912,7 +941,7 @@ class ControlPlaneAclManager(logger.Logger):
                 binary, '-A', 'INPUT', '-s', str(ip_prefix),
                 '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
             ]
-            commands.append(self._add_mgmt_port_exclusion(rule))
+            commands.append(self._add_mgmt_port_exclusion(rule, config_db_connector))
         return commands
 
     def get_acl_rules_and_translate_to_iptables_commands(self, namespace, config_db_connector):
@@ -952,8 +981,7 @@ class ControlPlaneAclManager(logger.Logger):
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-s', '127.0.0.1', '-i', 'lo', '-j', 'ACCEPT'])
         iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-s', '::1', '-i', 'lo', '-j', 'ACCEPT'])
         # When executed towards localhost inside VRFs the source interface is the master interface
-        # ConfigDB stores booleans as the strings "true"/"false"; compare, don't test truthiness
-        if config_db_connector.get_entry(self.MGMT_VRF_TABLE, "vrf_global").get("mgmtVrfEnabled", "false") == "true":
+        if self._is_mgmt_vrf_enabled(config_db_connector):
             iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['iptables', '-A', 'INPUT', '-s', '127.0.0.1', '-i', 'mgmt', '-j', 'ACCEPT'])
             iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + ['ip6tables', '-A', 'INPUT', '-s', '::1', '-i', 'mgmt', '-j', 'ACCEPT'])
         for vrf in config_db_connector.get_table(self.VRF_TABLE).keys():
@@ -981,6 +1009,13 @@ class ControlPlaneAclManager(logger.Logger):
 
         # Add iptables commands to allow internal chasiss midplane traffic
         iptables_cmds += self.generate_allow_internal_chasis_midplane_traffic(namespace, config_db_connector)
+
+        # Record the insertion point immediately before ESTABLISHED,RELATED so
+        # BGP management denies and BGP CTRLPLANE ACL DROP rules take effect
+        # ahead of conntrack acceptance (blocking both inbound sessions and
+        # replies to switch-initiated outbound BGP connections).
+        conntrack_insert_idx = len(iptables_cmds)
+        bgp_pre_conntrack_cmds = []
 
         # Add iptables/ip6tables commands to allow all incoming packets from established
         # connections or new connections which are related to established connections
@@ -1138,8 +1173,13 @@ class ControlPlaneAclManager(logger.Logger):
                     continue
                 ipv4_src_ip_set = set()
                 ipv6_src_ip_set = set()
+                sorted_priorities = sorted(iter(acl_rules.keys()), reverse=True)
+                has_bgp_drop = (
+                    acl_service == "BGP" and
+                    any(r.get("PACKET_ACTION") == "DROP" for r in acl_rules.values())
+                )
                 # For each ACL rule in this table (in descending order of priority)
-                for priority in sorted(iter(acl_rules.keys()), reverse=True):
+                for idx, priority in enumerate(sorted_priorities):
                     rule_props = acl_rules[priority]
 
                     if "PACKET_ACTION" not in rule_props:
@@ -1163,36 +1203,33 @@ class ControlPlaneAclManager(logger.Logger):
                     # Apply the rule to the default protocol(s) for this ACL service
                     for ip_protocol in ip_protocols:
                         for dst_port in dst_ports:
-                            rule_cmd = ["ip6tables"] if table_ip_version == 6 else ["iptables"]
+                            base_cmd = ["ip6tables"] if table_ip_version == 6 else ["iptables"]
 
                             if namespace != DEFAULT_NAMESPACE and self.ACL_SERVICES[acl_service]["multi_asic_ns_to_host_fwd"]:
-                                rule_cmd += ["-A", "FORWARD"]
+                                base_cmd += ["-A", "FORWARD"]
                             else:
-                                rule_cmd += ["-A", "INPUT"]
+                                base_cmd += ["-A", "INPUT"]
                             if ip_protocol != "any":
-                                rule_cmd += ["-p", str(ip_protocol)]
+                                base_cmd += ["-p", str(ip_protocol)]
 
                             if "SRC_IPV6" in rule_props and rule_props["SRC_IPV6"]:
-                                rule_cmd += ["-s", str(rule_props["SRC_IPV6"])]
+                                base_cmd += ["-s", str(rule_props["SRC_IPV6"])]
                                 if rule_props["PACKET_ACTION"] == "ACCEPT":
                                     ipv6_src_ip_set.add(rule_props["SRC_IPV6"])
                             elif "SRC_IP" in rule_props and rule_props["SRC_IP"]:
-                                rule_cmd += ["-s", str(rule_props["SRC_IP"])]
+                                base_cmd += ["-s", str(rule_props["SRC_IP"])]
                                 if rule_props["PACKET_ACTION"] == "ACCEPT":
                                     ipv4_src_ip_set.add(rule_props["SRC_IP"])
 
                             if "DST_IPV6" in rule_props and rule_props["DST_IPV6"]:
-                                rule_cmd += ["-d", str(rule_props["DST_IPV6"])]
+                                base_cmd += ["-d", str(rule_props["DST_IPV6"])]
                             elif "DST_IP" in rule_props and rule_props["DST_IP"]:
-                                rule_cmd += ["-d", str(rule_props["DST_IP"])]
+                                base_cmd += ["-d", str(rule_props["DST_IP"])]
 
                             if "IN_PORTS" in rule_props and rule_props["IN_PORTS"]:
-                                rule_cmd += ["-i", str(rule_props["IN_PORTS"])]
+                                base_cmd += ["-i", str(rule_props["IN_PORTS"])]
 
-                            # Destination port 0 is reserved/unused port, so, using it to apply the rule to all ports.
-                            if dst_port != "0":
-                                rule_cmd += ["--dport", str(dst_port)]
-
+                            tcp_flags_args = []
                             # If there are TCP flags present and ip protocol is TCP, append them
                             if ip_protocol == "tcp" and "TCP_FLAGS" in rule_props and rule_props["TCP_FLAGS"]:
                                 tcp_flags, tcp_flags_mask = rule_props["TCP_FLAGS"].split("/")
@@ -1201,26 +1238,75 @@ class ControlPlaneAclManager(logger.Logger):
                                 tcp_flags_mask = int(tcp_flags_mask, 16)
 
                                 if tcp_flags_mask > 0:
-                                    rule_cmd += ["--tcp-flags", "{}".format(self.parse_int_to_tcp_flags(tcp_flags_mask)), "{}".format(self.parse_int_to_tcp_flags(tcp_flags))]
+                                    tcp_flags_args = ["--tcp-flags", "{}".format(self.parse_int_to_tcp_flags(tcp_flags_mask)), "{}".format(self.parse_int_to_tcp_flags(tcp_flags))]
 
-                            # A BGP CTRLPLANE ACL is emitted before the automatic
-                            # session permits and cannot open the management
-                            # port. Keep an explicit IN_PORTS match instead of
-                            # appending a second (rejected) -i option.
+                            rule_cmd = list(base_cmd)
+                            # Destination port 0 is reserved/unused port, so, using it to apply the rule to all ports.
+                            if dst_port != "0":
+                                rule_cmd += ["--dport", str(dst_port)]
+                            rule_cmd += tcp_flags_args
+
+                            if acl_service == "BGP" and rule_props["PACKET_ACTION"] == "DROP":
+                                # Emit BGP ACL DROP rules before ESTABLISHED,RELATED
+                                # and match both --dport 179 (peer-initiated) and
+                                # --sport 179 (replies to switch-initiated outbound
+                                # sessions) so a culled peer stays down in both
+                                # directions.
+                                rule_cmd += ["-j", "DROP"]
+                                bgp_pre_conntrack_cmds.append(self.iptables_cmd_ns_prefix[namespace] + rule_cmd)
+                                if dst_port != "0":
+                                    sport_cmd = list(base_cmd) + ["--sport", str(dst_port)] + tcp_flags_args + ["-j", "DROP"]
+                                    bgp_pre_conntrack_cmds.append(self.iptables_cmd_ns_prefix[namespace] + sport_cmd)
+                                num_ctrl_plane_acl_rules += 1
+                                continue
+
+                            # A BGP CTRLPLANE ACL ACCEPT cannot open the
+                            # management port. Keep an explicit IN_PORTS match
+                            # instead of appending a second (rejected) -i option.
                             if acl_service == "BGP":
-                                self._add_mgmt_port_exclusion(rule_cmd)
+                                self._add_mgmt_port_exclusion(rule_cmd, config_db_connector)
 
                             # Append the packet action as the jump target
                             rule_cmd += ["-j", "{}".format(rule_props["PACKET_ACTION"])]
 
-                            iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + rule_cmd)
+                            if has_bgp_drop:
+                                # Preserve intra-table priority order relative to
+                                # lower-priority DROP rules emitted before
+                                # ESTABLISHED,RELATED.
+                                bgp_pre_conntrack_cmds.append(self.iptables_cmd_ns_prefix[namespace] + rule_cmd)
+                                lower_drop = any(
+                                    acl_rules[p].get("PACKET_ACTION") == "DROP"
+                                    for p in sorted_priorities[idx + 1:]
+                                )
+                                if (rule_props["PACKET_ACTION"] == "ACCEPT" and
+                                        lower_drop and dst_port != "0"):
+                                    reply_cmd = (
+                                        list(base_cmd) +
+                                        ["--sport", str(dst_port)] +
+                                        tcp_flags_args +
+                                        ["-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED"]
+                                    )
+                                    self._add_mgmt_port_exclusion(reply_cmd, config_db_connector)
+                                    reply_cmd += ["-j", "ACCEPT"]
+                                    bgp_pre_conntrack_cmds.append(self.iptables_cmd_ns_prefix[namespace] + reply_cmd)
+                            else:
+                                iptables_cmds.append(self.iptables_cmd_ns_prefix[namespace] + rule_cmd)
                             num_ctrl_plane_acl_rules += 1
 
 
                 service_to_source_ip_map.update({ acl_service:{ "ipv4":ipv4_src_ip_set, "ipv6":ipv6_src_ip_set } })
 
-        # Emit explicit BGP CTRLPLANE ACL rules first (above), then the automatic
-        # per-session permits, so a configured BGP ACL DROP wins for that source.
+        # Insert BGP management denies and pre-conntrack BGP CTRLPLANE ACL
+        # rules (DROPs and any higher-priority ACCEPTs in the same table)
+        # immediately ahead of ESTABLISHED,RELATED.
+        pre_conntrack = (
+            self.generate_bgp_mgmt_deny_iptables_commands(namespace, config_db_connector) +
+            bgp_pre_conntrack_cmds
+        )
+        iptables_cmds[conntrack_insert_idx:conntrack_insert_idx] = pre_conntrack
+
+        # Emit automatic per-session BGP permits after explicit BGP CTRLPLANE
+        # ACL rules, so a configured BGP ACL DROP wins for that source.
         # Numbered neighbors use the peer address family and, when configured,
         # the local address (an IP or an interface resolved through CONFIG_DB).
         # Interface names are BGP unnumbered neighbors. BGP_PEER_GROUP alone
@@ -1230,8 +1316,8 @@ class ControlPlaneAclManager(logger.Logger):
         iptables_cmds += self.generate_bgp_peer_range_iptables_commands(namespace, config_db_connector)
         iptables_cmds += self.generate_bgp_listen_prefix_iptables_commands(namespace, config_db_connector)
 
-        # After the approved BGP permits, enforce the management exclusion and
-        # the terminal TCP/179 default deny even when no explicit ACL exists.
+        # After the approved BGP permits, enforce the terminal TCP/179 default
+        # deny even when no explicit ACL exists.
         iptables_cmds += self.generate_bgp_default_deny_iptables_commands(namespace, config_db_connector)
 
         # Add iptables commands to block ip2me traffic

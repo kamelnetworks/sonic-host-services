@@ -23,6 +23,23 @@ def _is_bgp_rule(cmd, action):
             and '-j' in cmd and cmd[cmd.index('-j') + 1] == action)
 
 
+def _is_bgp_sport_rule(cmd, action):
+    """True if cmd is an INPUT rule for TCP source port 179 with action."""
+    return (cmd[0] in ('iptables', 'ip6tables')
+            and (('-A' in cmd and cmd[cmd.index('-A') + 1] == 'INPUT')
+                 or ('-I' in cmd and cmd[cmd.index('-I') + 1] == 'INPUT'))
+            and '-p' in cmd and cmd[cmd.index('-p') + 1] == 'tcp'
+            and '--sport' in cmd and cmd[cmd.index('--sport') + 1] == '179'
+            and '-j' in cmd and cmd[cmd.index('-j') + 1] == action)
+
+
+def _is_established_accept(cmd):
+    return (cmd[0] in ('iptables', 'ip6tables')
+            and '-A' in cmd and cmd[cmd.index('-A') + 1] == 'INPUT'
+            and '--ctstate' in cmd and 'ESTABLISHED' in cmd[cmd.index('--ctstate') + 1].split(',')
+            and '-j' in cmd and cmd[cmd.index('-j') + 1] == 'ACCEPT')
+
+
 def _is_bgp_permit(cmd):
     return _is_bgp_rule(cmd, 'ACCEPT')
 
@@ -32,22 +49,22 @@ def _has_match(cmd, match):
     return any(cmd[i] == opt and cmd[i + 1] == val for i in range(len(cmd) - 1))
 
 
-def _has_mgmt_exclusion(cmd):
-    return any(cmd[i:i + 3] == ['!', '-i', 'eth0'] for i in range(len(cmd) - 2))
+def _has_mgmt_exclusion(cmd, mgmt_intf='eth0'):
+    return any(cmd[i:i + 3] == ['!', '-i', mgmt_intf] for i in range(len(cmd) - 2))
 
 
 def _is_scoped(cmd):
     """
     True if the permit is limited in any way that keeps it off the
     management port: a source match (-s), an ingress interface match (-i)
-    or upstream's management exclusion ('!', '-i', 'eth0').
+    or a negated management-interface exclusion ('!', '-i', 'eth0'|'mgmt').
     """
     if '-s' in cmd:
         return True
     for i, tok in enumerate(cmd):
         if tok == '-i':
             return True
-        if tok == '!' and cmd[i + 1:i + 3] == ['-i', 'eth0']:
+        if tok == '!' and cmd[i + 1:i + 3] in (['-i', 'eth0'], ['-i', 'mgmt']):
             return True
     return False
 
@@ -111,18 +128,28 @@ class TestCaclmgrdBgpMgmtExclusion(TestCase):
     @parameterized.expand(CACLMGRD_BGP_FALLBACK_TEST_VECTOR)
     @patchfs
     def test_bgp_acl_drop_precedes_the_automatic_permit(self, _test_name, test_data, fs):
-        """A configured BGP ACL DROP must win over the automatic session permit."""
+        """A configured BGP ACL DROP must win over conntrack ESTABLISHED and automatic permits."""
         if "acl_drop" not in test_data:
             return
         binary, source = test_data["acl_drop"]
         rules = self._generate(test_data, fs)
-        drop_indexes = [i for i, r in enumerate(rules)
-                        if r[0] == binary and _is_bgp_rule(r, 'DROP') and _has_match(r, ['-s', source])]
+        dport_drop_indexes = [i for i, r in enumerate(rules)
+                              if r[0] == binary and _is_bgp_rule(r, 'DROP') and _has_match(r, ['-s', source])]
+        sport_drop_indexes = [i for i, r in enumerate(rules)
+                              if r[0] == binary and _is_bgp_sport_rule(r, 'DROP') and _has_match(r, ['-s', source])]
+        estab_indexes = [i for i, r in enumerate(rules)
+                         if r[0] == binary and _is_established_accept(r)]
         accept_indexes = [i for i, r in enumerate(rules)
                           if r[0] == binary and _is_bgp_permit(r) and _has_match(r, ['-s', source.split('/')[0]])]
-        self.assertTrue(drop_indexes, "No {} BGP ACL DROP for {} in: {}".format(binary, source, rules))
+        self.assertTrue(dport_drop_indexes, "No {} BGP ACL --dport 179 DROP for {} in: {}".format(binary, source, rules))
+        self.assertTrue(sport_drop_indexes, "No {} BGP ACL --sport 179 DROP for {} in: {}".format(binary, source, rules))
+        self.assertTrue(estab_indexes, "No {} ESTABLISHED,RELATED ACCEPT in: {}".format(binary, rules))
         self.assertTrue(accept_indexes, "No {} automatic permit for {} in: {}".format(binary, source, rules))
-        self.assertLess(max(drop_indexes), min(accept_indexes),
+        self.assertLess(max(dport_drop_indexes), min(estab_indexes),
+                        "BGP ACL --dport 179 DROP must precede ESTABLISHED,RELATED; rules: {}".format(rules))
+        self.assertLess(max(sport_drop_indexes), min(estab_indexes),
+                        "BGP ACL --sport 179 DROP must precede ESTABLISHED,RELATED; rules: {}".format(rules))
+        self.assertLess(max(dport_drop_indexes), min(accept_indexes),
                         "BGP ACL DROP must be emitted before the automatic permit; rules: {}".format(rules))
 
     @parameterized.expand(CACLMGRD_BGP_FALLBACK_TEST_VECTOR)
@@ -254,8 +281,65 @@ class TestCaclmgrdBgpMgmtExclusion(TestCase):
                         "malformed listen prefix must be logged")
 
     @patchfs
+    def test_mgmt_vrf_enabled_excludes_mgmt_and_eth0_on_bgp_permits(self, fs):
+        """With MGMT_VRF_CONFIG enabled, BGP permits exclude 'mgmt' and early DROPs cover eth0 + mgmt."""
+        config = self._config(
+            MGMT_VRF_CONFIG={"vrf_global": {"mgmtVrfEnabled": "true"}},
+            BGP_NEIGHBOR={
+                "10.0.0.2": {"name": "peer4", "asn": "65001", "local_addr": "10.0.0.1"},
+            },
+            BGP_PEER_RANGE={
+                "MGMT_V6": {"name": "MGMT_V6", "ip_range": ["2a0a:d980:1981:108::/64"]},
+            },
+            BGP_GLOBALS_LISTEN_PREFIX={
+                "default|10.255.0.0/25": {"peer_group": "PEER_V4"},
+            },
+            ACL_TABLE={
+                "BGP_ACL": {"stage": "INGRESS", "type": "CTRLPLANE", "services": ["BGP"]},
+            },
+            ACL_RULE={
+                "BGP_ACL|ALLOW_EXT": {
+                    "PACKET_ACTION": "ACCEPT",
+                    "PRIORITY": "100",
+                    "SRC_IP": "203.0.113.0/24",
+                },
+                "BGP_ACL|ALLOW_MGMT_VRF": {
+                    "PACKET_ACTION": "ACCEPT",
+                    "PRIORITY": "90",
+                    "SRC_IP": "203.0.113.0/24",
+                    "IN_PORTS": "mgmt",
+                },
+            },
+        )
+        daemon, rules = self._generate_config(config, fs, mock_warning=True)
+
+        permits = [r for r in rules if _is_bgp_permit(r)]
+        self.assertTrue(permits, "expected BGP permits in: {}".format(rules))
+        for rule in permits:
+            self.assertEqual(rule.count('-i'), 1,
+                             "BGP permit must have exactly one -i option: {}".format(rule))
+            self.assertTrue(_has_mgmt_exclusion(rule, 'mgmt'),
+                            "with mgmt VRF enabled, permit must carry '! -i mgmt': {}".format(rule))
+
+        # Early management denies must cover BOTH eth0 and mgmt for IPv4 and IPv6
+        # and precede all BGP permits.
+        first_permit = min(i for i, r in enumerate(rules) if _is_bgp_permit(r))
+        for binary in ('iptables', 'ip6tables'):
+            for intf in ('eth0', 'mgmt'):
+                deny_idx = [i for i, r in enumerate(rules)
+                            if r[0] == binary and _is_bgp_rule(r, 'DROP') and _has_match(r, ['-i', intf])]
+                self.assertTrue(deny_idx, "missing {} -i {} BGP DROP in: {}".format(binary, intf, rules))
+                self.assertLess(max(deny_idx), first_permit,
+                                "{} -i {} BGP DROP must precede all BGP permits".format(binary, intf))
+
+        # Explicit ACCEPT with IN_PORTS mgmt must be skipped and logged.
+        self.assertFalse(any(_is_bgp_permit(r) and _has_match(r, ['-i', 'mgmt'])
+                             and '!' not in r for r in rules))
+        self.assertTrue(daemon.log_warning.called)
+
+    @patchfs
     def test_scoped_bgp_acl_drop_with_in_ports_beats_automatic_permit(self, fs):
-        """A scoped DROP with IN_PORTS still comes before the automatic permit."""
+        """A scoped DROP with IN_PORTS still comes before ESTABLISHED and the automatic permit."""
         config = self._config(
             BGP_NEIGHBOR={
                 "10.255.0.77": {
@@ -282,13 +366,19 @@ class TestCaclmgrdBgpMgmtExclusion(TestCase):
         )
         _, rules = self._generate_config(config, fs)
         drops = [i for i, r in enumerate(rules)
-                 if _is_bgp_rule(r, 'DROP') and _has_match(r, ['-s', '10.255.0.77/32'])]
+                 if (_is_bgp_rule(r, 'DROP') or _is_bgp_sport_rule(r, 'DROP'))
+                 and _has_match(r, ['-s', '10.255.0.77/32'])]
+        estab = [i for i, r in enumerate(rules)
+                 if r[0] == 'iptables' and _is_established_accept(r)]
         permits = [i for i, r in enumerate(rules)
                    if _is_bgp_permit(r) and _has_match(r, ['-s', '10.255.0.77'])]
-        self.assertTrue(drops, "No scoped BGP ACL DROP in: {}".format(rules))
+        self.assertEqual(len(drops), 2, "expected both --dport 179 and --sport 179 scoped DROPs: {}".format(rules))
+        self.assertTrue(estab, "No ESTABLISHED,RELATED accept in: {}".format(rules))
         self.assertTrue(permits, "No automatic BGP permit in: {}".format(rules))
+        self.assertLess(max(drops), min(estab),
+                        "scoped DROPs must precede ESTABLISHED,RELATED: {}".format(rules))
         self.assertLess(max(drops), min(permits),
-                        "scoped DROP must precede the automatic permit: {}".format(rules))
+                        "scoped DROPs must precede the automatic permit: {}".format(rules))
         for index in drops:
             self.assertEqual(rules[index].count('-i'), 1,
                              "scoped DROP has duplicate ingress options: {}".format(rules[index]))
