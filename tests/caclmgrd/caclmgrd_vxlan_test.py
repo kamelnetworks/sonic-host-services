@@ -58,6 +58,7 @@ class FakeIptables(object):
         self.chains = {'iptables': [], 'ip6tables': []}
         self.calls = []
         self.fail_insert = 0
+        self.fail_flush = False
         self.check_rc = None
         self.on_flush = None
 
@@ -69,6 +70,8 @@ class FakeIptables(object):
         chain = self.chains[ipt]
         op = cmd[1]
         if op == '-F' and (len(cmd) == 2 or cmd[2] == 'INPUT'):
+            if self.fail_flush and ipt == 'iptables':
+                return FakeProc(4, '', 'iptables: simulated flush failure.\n')
             del chain[:]
             if self.on_flush and ipt == 'iptables':
                 self.on_flush()
@@ -272,6 +275,28 @@ class TestCaclmgrdVxlan(TestCase):
             self.assertEqual(self.ipt.count('10.1.0.32'), 1)
             self.assertEqual(mgr.vxlan_installed[''], {'10.1.0.32'})
             self.assertIn(['iptables', '-I', 'INPUT', '2'] + list(vxlan_spec('10.1.0.32')), self.ipt.calls)
+        self.run_patched(fs, body)
+
+    @patchfs
+    def test_failed_flush_keeps_withdrawn_permit_pending(self, fs):
+        def body(mgr):
+            old_ip, new_ip = '10.1.0.32', '10.1.0.33'
+            mgr.update_vxlan_tunnel('vtep1', 'SET', [('src_ip', old_ip)])
+            self.ipt.fail_flush = True
+            mgr.get_chain_list = mock.MagicMock(return_value=['INPUT', 'FORWARD', 'OUTPUT'])
+
+            # Run the rebuild after the SET updates desired state, before reconciliation.
+            with mock.patch.object(mgr, 'sync_all_vxlan_rules',
+                                   side_effect=lambda: mgr.update_control_plane_acls('', mgr.config_db_map[''])):
+                mgr.update_vxlan_tunnel('vtep1', 'SET', [('src_ip', new_ip)])
+
+            self.assertEqual(self.ipt.count(old_ip), 1)
+            self.assertEqual(self.ipt.count(new_ip), 1)
+            self.assertTrue(mgr.vxlan_rules_pending())
+            mgr.sync_all_vxlan_rules()
+            self.assertEqual(self.ipt.count(old_ip), 0)
+            self.assertEqual(self.ipt.count(new_ip), 1)
+            self.assertFalse(mgr.vxlan_rules_pending())
         self.run_patched(fs, body)
 
     @patchfs

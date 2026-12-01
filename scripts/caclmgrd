@@ -1047,8 +1047,14 @@ class ControlPlaneAclManager(logger.Logger):
             self.log_info("  " + ' '.join(cmd))
 
         self.run_commands(iptables_cmds)
-        self.vxlan_installed[namespace] = set(src_ip for src_ip in set(self.vxlan_src_ips.values())
-                                              if self.vxlan_rule_state(namespace, src_ip) == 0)
+        wanted = set(self.vxlan_src_ips.values())
+        previously_installed = self.vxlan_installed.get(namespace, set())
+        installed = {src_ip for src_ip in wanted if self.vxlan_rule_state(namespace, src_ip) == 0}
+        # A failed flush or presence check can leave a withdrawn permit in INPUT.
+        # Keep tracking it until reconciliation confirms that it is absent.
+        installed.update(src_ip for src_ip in previously_installed - wanted
+                         if self.vxlan_rule_state(namespace, src_ip) != 1)
+        self.vxlan_installed[namespace] = installed
         self.vxlan_failed = set(f for f in self.vxlan_failed if f[0] != namespace)
 
         self.update_control_plane_nat_acls(namespace, service_to_source_ip_map, config_db_connector)
