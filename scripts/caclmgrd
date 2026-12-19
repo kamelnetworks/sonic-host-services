@@ -840,12 +840,16 @@ class ControlPlaneAclManager(logger.Logger):
         return addresses
 
     def generate_bgp_neighbor_iptables_commands(self, namespace, config_db_connector):
-        """Build the automatic TCP/179 permits for configured BGP neighbors."""
+        """Build BGP permits and link-local BFD permits for interface peers."""
         commands = []
         prefix = self.iptables_cmd_ns_prefix[namespace]
+        vrfs = config_db_connector.get_table(self.VRF_TABLE)
+        management_interfaces = self._management_interface_names(config_db_connector)
+        link_local_ingress = set()
         for key, config in config_db_connector.get_table(self.BGP_NEIGHBOR).items():
             config = config or {}
-            peer = key[-1] if isinstance(key, tuple) else key
+            key_parts = key if isinstance(key, tuple) else str(key).split('|')
+            peer = key_parts[-1]
             try:
                 peer_network = ipaddress.ip_network(str(peer), strict=False)
             except (TypeError, ValueError):
@@ -853,18 +857,22 @@ class ControlPlaneAclManager(logger.Logger):
                 # port, port-channel and VLAN names may become an -i match;
                 # garbage keys are logged and skipped.
                 interface_name = str(peer)
-                if not re.match(r'^(?:Ethernet|PortChannel|Vlan)\d+$', interface_name):
+                if not re.fullmatch(r'(?:Ethernet|PortChannel|Vlan)\d+|(?:Ethernet|Eth|PortChannel|Po)\d+\.\d+',
+                                    interface_name):
                     self.log_warning("Ignoring BGP_NEIGHBOR '{}': not an IP address or a valid "
                                      "unnumbered interface name".format(key))
                     continue
-                rule = prefix + [
-                    'ip6tables', '-A', 'INPUT', '-i', interface_name,
-                    '-s', 'fe80::/10', '-d', 'fe80::/10',
-                    '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
-                ]
-                # The positive interface match already excludes eth0; adding
-                # another -i would be rejected by iptables.
-                commands.append(self._add_mgmt_port_exclusion(rule, config_db_connector))
+                if interface_name in management_interfaces or interface_name.split('.')[0] in management_interfaces:
+                    continue
+                link_local_ingress.add(interface_name)
+
+                # Linux can present non-ND link-local packets to INPUT on the
+                # VRF master, where the original interface cannot match -i.
+                if len(key_parts) == 2:
+                    vrf = key_parts[0]
+                    if (vrf in vrfs and vrf not in management_interfaces and
+                            re.fullmatch(r'Vrf[a-zA-Z0-9_-]+', vrf)):
+                        link_local_ingress.add(vrf)
                 continue
 
             binary = 'iptables' if peer_network.version == 4 else 'ip6tables'
@@ -893,6 +901,15 @@ class ControlPlaneAclManager(logger.Logger):
                     '-p', 'tcp', '--dport', '179', '-j', 'ACCEPT',
                 ]
                 commands.append(self._add_mgmt_port_exclusion(rule, config_db_connector))
+
+        for interface_name in sorted(link_local_ingress):
+            rule = prefix + [
+                'ip6tables', '-A', 'INPUT', '-i', interface_name,
+                '-s', 'fe80::/10', '-d', 'fe80::/10',
+            ]
+            commands.append(rule + ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
+            # FRR software BFD may run without a STATE_DB BFD_SESSION_TABLE event.
+            commands.append(rule + ['-p', 'udp', '-m', 'multiport', '--dports', '3784,4784', '-j', 'ACCEPT'])
         return commands
 
     def generate_bgp_peer_range_iptables_commands(self, namespace, config_db_connector):
