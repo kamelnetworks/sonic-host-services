@@ -212,12 +212,46 @@ class TestCaclmgrdBgpDefaultDeny(TestCase):
         manager = self.caclmgrd.ControlPlaneAclManager
         manager.get_namespace_mgmt_ip = mock.MagicMock(return_value='')
         manager.get_namespace_mgmt_ipv6 = mock.MagicMock(return_value='')
-        manager.generate_block_ip2me_traffic_iptables_commands = mock.MagicMock(return_value=[])
         manager.get_chain_list = mock.MagicMock(return_value=["INPUT", "FORWARD", "OUTPUT"])
         manager.get_chassis_midplane_interface_ip = mock.MagicMock(return_value='')
         daemon = manager("caclmgrd")
         rules, _ = daemon.get_acl_rules_and_translate_to_iptables_commands('', MockConfigDb())
         return [list(r) for r in rules]
+
+    @parameterized.expand([
+        ("VLAN in a named VRF", "Vrfsvc|Vlan3122", ("Vlan3122", "Vrfsvc")),
+        ("VLAN in the default VRF", "default|Vlan3122", ("Vlan3122",)),
+        ("bare subinterface", "Eth0.20", ("Eth0.20",)),
+        ("numbered peer in a named VRF", "Vrfsvc|2001:db8::2", ()),
+        ("management interface", "Vrfsvc|Ethernet0", ()),
+        ("invalid interface", "Vrfsvc|Vlan3122+", ()),
+    ])
+    @patchfs
+    def test_unnumbered_bgp_and_bfd_ingress(self, _name, peer_key, permitted_ingress, fs):
+        config = dict(_CONFIG_COMMON)
+        config.update({
+            "BGP_NEIGHBOR": {peer_key: {"asn": "65001"}},
+            "VRF": {"Vrfsvc": {}, "Vrfother": {}},
+            "VLAN_INTERFACE": {"Vlan3122|fe80::1/64": {}},
+            "MGMT_INTERFACE": {"Ethernet0|192.0.2.100/24": {}},
+            # A control-plane ACL makes unmatched packets fall through to DROP.
+            "ACL_TABLE": {"SSH_ACL": {"stage": "INGRESS", "type": "CTRLPLANE", "services": ["SSH"]}},
+            "ACL_RULE": {"SSH_ACL|ALLOW": {
+                "PACKET_ACTION": "ACCEPT", "PRIORITY": "10", "SRC_IPV6": "2001:db8:1::/64",
+            }},
+        })
+        rules = self._generate(config, fs)
+        for proto, dport in [('tcp', 179), ('udp', 3784), ('udp', 4784)]:
+            for ingress in ('Vlan3122', 'Eth0.20', 'Vrfsvc', 'Vrfother', 'mgmt', 'Ethernet0'):
+                expected = 'ACCEPT' if ingress in permitted_ingress else 'DROP'
+                with self.subTest(proto=proto, dport=dport, ingress=ingress):
+                    self.assertEqual(expected, input_chain_verdict(
+                        rules, Packet('fe80::2', 'fe80::1', ingress, proto=proto, dport=dport)))
+            for source, dest in [('2001:db8::3', 'fe80::1'), ('fe80::2', '2001:db8::1'),
+                                 ('192.0.2.2', '192.0.2.1')]:
+                with self.subTest(proto=proto, dport=dport, source=source, dest=dest):
+                    self.assertEqual('DROP', input_chain_verdict(
+                        rules, Packet(source, dest, 'Vrfsvc', proto=proto, dport=dport)))
 
     @patchfs
     def test_explicit_bgp_accept_on_eth0_is_dropped_at_final_disposition(self, fs):
