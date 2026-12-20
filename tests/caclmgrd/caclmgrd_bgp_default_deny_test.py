@@ -121,6 +121,7 @@ def _rule_matches(rule, packet):
 def input_chain_verdict(cmds, packet):
     """Return the first terminal INPUT verdict for the packet, or the policy."""
     policy = None
+    chains = {}
     for cmd in cmds:
         cmd = list(cmd)
         if cmd[:3] == NS_PREFIX or not cmd or cmd[0] != packet.tool:
@@ -128,12 +129,24 @@ def input_chain_verdict(cmds, packet):
         if cmd[1:3] == ['-P', 'INPUT']:
             policy = cmd[3]
             continue
-        if cmd[1:3] != ['-A', 'INPUT']:
-            continue
-        matches, target = _rule_matches(cmd[3:], packet)
-        if matches and target in ('ACCEPT', 'DROP', 'REJECT'):
-            return target
-    return policy
+        if cmd[1] == '-A':
+            chains.setdefault(cmd[2], []).append(cmd[3:])
+
+    def verdict(chain):
+        for rule in chains.get(chain, []):
+            matches, target = _rule_matches(rule, packet)
+            if not matches:
+                continue
+            if target == 'RETURN':
+                return None
+            if target in ('ACCEPT', 'DROP', 'REJECT'):
+                return target
+            decision = verdict(target)
+            if decision:
+                return decision
+        return None
+
+    return verdict('INPUT') or policy
 
 
 def _bgp_input_rule_indexes(rules, binary, target, source=None, ingress=None):
@@ -217,6 +230,43 @@ class TestCaclmgrdBgpDefaultDeny(TestCase):
         daemon = manager("caclmgrd")
         rules, _ = daemon.get_acl_rules_and_translate_to_iptables_commands('', MockConfigDb())
         return [list(r) for r in rules]
+
+    @parameterized.expand([
+        ('default', {}, ()),
+        ('disabled', {'global': {'enabled': 'false'}, 'Vlan3122': {'enabled': 'false'}}, ()),
+        ('svi', {'Vlan3122': {'enabled': 'true'}}, ('Vlan3122', 'Vrfsvc')),
+        ('global', {'global': {'enabled': 'true'}}, ('Vlan3122', 'Vrfsvc', 'Vrfother', 'Ethernet4')),
+        ('management', {'Ethernet0': {'enabled': 'true'}, 'Vlan100': {'enabled': 'true'}}, ()),
+    ])
+    @patchfs
+    def test_split_unified_link_local_allow_without_bgp_neighbors(self, _name, policy, allowed, fs):
+        config = dict(_CONFIG_COMMON)
+        config.update({
+            'DEVICE_METADATA': {'localhost': {'type': 'LeafRouter', 'docker_routing_config_mode': 'split-unified'}},
+            'BGP_LINK_LOCAL_ALLOW': policy,
+            'VRF': {'Vrfsvc': {}, 'Vrfother': {}},
+            'VLAN_INTERFACE': {'Vlan3122': {'vrf_name': 'Vrfsvc'}, 'Vlan3122|fe80::1/64': {},
+                               'Vlan100': {'vrf_name': 'mgmt'}},
+            'MGMT_INTERFACE': {'Ethernet0|192.0.2.100/24': {}},
+            'ACL_TABLE': {'BGP_ACL': {'stage': 'INGRESS', 'type': 'CTRLPLANE', 'services': ['BGP']}},
+            'ACL_RULE': {'BGP_ACL|BLOCK': {
+                'PACKET_ACTION': 'DROP', 'PRIORITY': '10', 'SRC_IPV6': 'fe80::3/128',
+            }},
+        })
+        rules = self._generate(config, fs)
+        for proto, dport in [('tcp', 179), ('udp', 3784), ('udp', 4784)]:
+            for ingress in ('Vlan3122', 'Vrfsvc', 'Vrfother', 'Ethernet4', 'eth0', 'mgmt', 'Ethernet0'):
+                with self.subTest(proto=proto, dport=dport, ingress=ingress):
+                    expected = 'ACCEPT' if ingress in allowed else 'DROP'
+                    self.assertEqual(expected, input_chain_verdict(
+                        rules, Packet('fe80::2', 'fe80::1', ingress, proto=proto, dport=dport)))
+            for src, dst in [('2001:db8::2', 'fe80::1'), ('fe80::2', '2001:db8::1'), ('192.0.2.2', '192.0.2.1')]:
+                with self.subTest(proto=proto, dport=dport, src=src, dst=dst):
+                    self.assertEqual('DROP', input_chain_verdict(
+                        rules, Packet(src, dst, 'Vrfsvc', proto=proto, dport=dport)))
+        self.assertEqual('DROP', input_chain_verdict(rules, Packet('fe80::3', 'fe80::1', 'Vrfsvc')))
+        self.assertEqual('DROP', input_chain_verdict(
+            rules, Packet('fe80::2', 'fe80::1', 'Vrfsvc', proto='udp', dport=3785)))
 
     @parameterized.expand([
         ("VLAN in a named VRF", "Vrfsvc|Vlan3122", ("Vlan3122", "Vrfsvc")),

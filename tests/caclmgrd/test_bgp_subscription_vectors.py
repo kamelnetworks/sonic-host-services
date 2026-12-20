@@ -123,6 +123,30 @@ CACLMGRD_BGP_SUBSCRIPTION_TEST_VECTOR = [
         },
     ],
     [
+        "BGP_LINK_LOCAL_ALLOW_SET",
+        {
+            "table": "BGP_LINK_LOCAL_ALLOW",
+            "event": ("Vlan3122", "SET", [("enabled", "true")]),
+            "regenerates": True,
+        },
+    ],
+    [
+        "BGP_LINK_LOCAL_ALLOW_DEL",
+        {
+            "table": "BGP_LINK_LOCAL_ALLOW",
+            "event": ("global", "DEL", []),
+            "regenerates": True,
+        },
+    ],
+    [
+        "VLAN_SUB_INTERFACE_VRF_CHANGE",
+        {
+            "table": "VLAN_SUB_INTERFACE",
+            "event": ("Eth0.20", "SET", [("vrf_name", "Vrfsvc")]),
+            "regenerates": True,
+        },
+    ],
+    [
         # The interface tables supply local_addr resolution and the ip2me DROP list.
         "LOOPBACK_INTERFACE_SET",
         {

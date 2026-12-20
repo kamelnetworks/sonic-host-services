@@ -96,6 +96,10 @@ class ControlPlaneAclManager(logger.Logger):
     VRF_TABLE = "VRF"
 
     BGP_NEIGHBOR = "BGP_NEIGHBOR"
+    BGP_LINK_LOCAL_ALLOW = "BGP_LINK_LOCAL_ALLOW"
+    BGP_LINK_LOCAL_CHAIN = "BGP_LINK_LOCAL_ALLOW"
+    BGP_LINK_LOCAL_INTERFACE_PATTERN = r'(?:Ethernet|PortChannel|Vlan)\d+|(?:Ethernet|Eth|PortChannel|Po)\d+\.\d+'
+    VLAN_SUB_INTERFACE_TABLE = "VLAN_SUB_INTERFACE"
     BGP_PEER_GROUP = "BGP_PEER_GROUP"
     BGP_PEER_RANGE = "BGP_PEER_RANGE"
     BGP_GLOBALS_LISTEN_PREFIX = "BGP_GLOBALS_LISTEN_PREFIX"
@@ -857,22 +861,13 @@ class ControlPlaneAclManager(logger.Logger):
                 # port, port-channel and VLAN names may become an -i match;
                 # garbage keys are logged and skipped.
                 interface_name = str(peer)
-                if not re.fullmatch(r'(?:Ethernet|PortChannel|Vlan)\d+|(?:Ethernet|Eth|PortChannel|Po)\d+\.\d+',
-                                    interface_name):
+                if not re.fullmatch(self.BGP_LINK_LOCAL_INTERFACE_PATTERN, interface_name):
                     self.log_warning("Ignoring BGP_NEIGHBOR '{}': not an IP address or a valid "
                                      "unnumbered interface name".format(key))
                     continue
-                if interface_name in management_interfaces or interface_name.split('.')[0] in management_interfaces:
-                    continue
-                link_local_ingress.add(interface_name)
-
-                # Linux can present non-ND link-local packets to INPUT on the
-                # VRF master, where the original interface cannot match -i.
-                if len(key_parts) == 2:
-                    vrf = key_parts[0]
-                    if (vrf in vrfs and vrf not in management_interfaces and
-                            re.fullmatch(r'Vrf[a-zA-Z0-9_-]+', vrf)):
-                        link_local_ingress.add(vrf)
+                vrf = key_parts[0] if len(key_parts) == 2 else ''
+                link_local_ingress.update(self.get_bgp_link_local_ingress(
+                    interface_name, vrf, vrfs, management_interfaces))
                 continue
 
             binary = 'iptables' if peer_network.version == 4 else 'ip6tables'
@@ -903,13 +898,65 @@ class ControlPlaneAclManager(logger.Logger):
                 commands.append(self._add_mgmt_port_exclusion(rule, config_db_connector))
 
         for interface_name in sorted(link_local_ingress):
-            rule = prefix + [
-                'ip6tables', '-A', 'INPUT', '-i', interface_name,
-                '-s', 'fe80::/10', '-d', 'fe80::/10',
-            ]
-            commands.append(rule + ['-p', 'tcp', '--dport', '179', '-j', 'ACCEPT'])
-            # FRR software BFD may run without a STATE_DB BFD_SESSION_TABLE event.
-            commands.append(rule + ['-p', 'udp', '-m', 'multiport', '--dports', '3784,4784', '-j', 'ACCEPT'])
+            commands.extend(self.bgp_link_local_input_rules(namespace, ['-i', interface_name], 'ACCEPT'))
+        return commands
+
+    @staticmethod
+    def get_bgp_link_local_ingress(interface_name, vrf, vrfs, management_interfaces):
+        if interface_name in management_interfaces or interface_name.split('.')[0] in management_interfaces:
+            return []
+        # IPv6 INPUT sees the VRF master for non-ND link-local traffic on
+        # Linux 6.12, so this permit also covers the other members of that VRF.
+        if vrf in vrfs and vrf not in management_interfaces and re.fullmatch(r'Vrf[a-zA-Z0-9_-]+', vrf):
+            return [interface_name, vrf]
+        return [interface_name]
+
+    def bgp_link_local_input_rules(self, namespace, ingress_match, target):
+        rule = self.iptables_cmd_ns_prefix[namespace] + [
+            'ip6tables', '-A', 'INPUT', *ingress_match, '-s', 'fe80::/10', '-d', 'fe80::/10',
+        ]
+        # FRR software BFD may run without a STATE_DB BFD_SESSION_TABLE event.
+        return [
+            rule + ['-p', 'tcp', '--dport', '179', '-j', target],
+            rule + ['-p', 'udp', '-m', 'multiport', '--dports', '3784,4784', '-j', target],
+        ]
+
+    def generate_bgp_link_local_allow_iptables_commands(self, namespace, config_db_connector):
+        """Build opt-in permits for interface peers configured outside CONFIG_DB."""
+        enabled = {key for key, entry in config_db_connector.get_table(self.BGP_LINK_LOCAL_ALLOW).items()
+                   if entry.get('enabled') == 'true'}
+        if not enabled:
+            return []
+
+        management_interfaces = self._management_interface_names(config_db_connector)
+        if 'global' in enabled:
+            prefix = self.iptables_cmd_ns_prefix[namespace] + ['ip6tables']
+            chain = self.BGP_LINK_LOCAL_CHAIN
+            commands = [prefix + ['-N', chain]]
+            for name in sorted(management_interfaces):
+                commands.append(prefix + ['-A', chain, '-i', name, '-j', 'RETURN'])
+            commands.append(prefix + ['-A', chain, '-j', 'ACCEPT'])
+            commands.extend(self.bgp_link_local_input_rules(namespace, [], chain))
+            return commands
+
+        vrf_by_interface = {}
+        for table in ('INTERFACE', 'PORTCHANNEL_INTERFACE', self.VLAN_INTF_TABLE, self.VLAN_SUB_INTERFACE_TABLE):
+            for name, entry in config_db_connector.get_table(table).items():
+                if name in enabled:
+                    vrf_by_interface[name] = entry.get('vrf_name', '')
+
+        vrfs = config_db_connector.get_table(self.VRF_TABLE)
+        ingress = set()
+        for name in enabled:
+            vrf = vrf_by_interface.get(name, '')
+            if (isinstance(name, str) and len(name) <= 15
+                    and re.fullmatch(self.BGP_LINK_LOCAL_INTERFACE_PATTERN, name)
+                    and vrf not in management_interfaces):
+                ingress.update(self.get_bgp_link_local_ingress(
+                    name, vrf, vrfs, management_interfaces))
+        commands = []
+        for name in sorted(ingress):
+            commands.extend(self.bgp_link_local_input_rules(namespace, ['-i', name], 'ACCEPT'))
         return commands
 
     def generate_bgp_peer_range_iptables_commands(self, namespace, config_db_connector):
@@ -1330,6 +1377,7 @@ class ControlPlaneAclManager(logger.Logger):
         # defines no sources; BGP_PEER_RANGE (split mode) and
         # BGP_GLOBALS_LISTEN_PREFIX (unified mode) prefixes are permitted.
         iptables_cmds += self.generate_bgp_neighbor_iptables_commands(namespace, config_db_connector)
+        iptables_cmds += self.generate_bgp_link_local_allow_iptables_commands(namespace, config_db_connector)
         iptables_cmds += self.generate_bgp_peer_range_iptables_commands(namespace, config_db_connector)
         iptables_cmds += self.generate_bgp_listen_prefix_iptables_commands(namespace, config_db_connector)
 
@@ -1690,6 +1738,7 @@ class ControlPlaneAclManager(logger.Logger):
             bgp_subscriber_table_map[namespace] = []
             for table_name in ([self.BGP_NEIGHBOR, self.BGP_PEER_RANGE,
                                 self.BGP_GLOBALS_LISTEN_PREFIX, self.BGP_PEER_GROUP,
+                                self.BGP_LINK_LOCAL_ALLOW, self.VLAN_SUB_INTERFACE_TABLE,
                                 self.MGMT_INTERFACE_TABLE] +
                                self.BGP_INTERFACE_TABLES):
                 subscribe_bgp_table = swsscommon.SubscriberStateTable(acl_db_connector, table_name)
